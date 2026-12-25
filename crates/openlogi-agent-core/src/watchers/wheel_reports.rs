@@ -4,7 +4,7 @@
 use std::{thread, time::Duration};
 
 use openlogi_hid::session::gesture::MainWheelReports;
-use openlogi_hook::PostedInput;
+use openlogi_inject::PostedInput;
 use tokio::sync::watch;
 use tracing::{debug, warn};
 
@@ -31,7 +31,7 @@ pub fn spawn() -> watch::Receiver<MainWheelReports> {
         .name("openlogi-wheel-reports".into())
         .spawn(move || {
             while !tx.is_closed() {
-                let current = reports_for(openlogi_hook::posted_input());
+                let current = reports_for(openlogi_inject::posted_scroll());
                 tx.send_if_modified(|published| {
                     let changed = *published != current;
                     if changed {

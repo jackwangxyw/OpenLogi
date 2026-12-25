@@ -11,8 +11,6 @@ mod worker;
 pub(crate) mod foreground;
 #[cfg(target_os = "windows")]
 mod hook;
-#[cfg(target_os = "windows")]
-mod integrity;
 
 #[cfg(target_os = "windows")]
 pub(crate) mod pointer;

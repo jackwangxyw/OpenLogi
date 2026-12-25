@@ -20,12 +20,7 @@ fn main() {
     println!("Polling the focused app every second — switch windows to test.");
     loop {
         match openlogi_hook::frontmost_application() {
-            Some(app) => println!(
-                "{}\t{}\tposted input: {:?}",
-                app.id,
-                app.display_name,
-                openlogi_hook::posted_input()
-            ),
+            Some(app) => println!("{}\t{}", app.id, app.display_name),
             None => println!("(none — no frontmost window, or no reader on this platform)"),
         }
         std::thread::sleep(std::time::Duration::from_secs(1));

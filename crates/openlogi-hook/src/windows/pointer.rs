@@ -66,12 +66,7 @@ fn class_name(window: HWND) -> Option<String> {
     Some(String::from_utf16_lossy(&class[..len]))
 }
 
-/// The process that owns the window under the pointer.
-pub(super) fn hovered_process() -> Option<u32> {
-    process_id(window_under_pointer()?).map(i32::cast_unsigned)
-}
-
-fn window_under_pointer() -> Option<HWND> {
+pub(crate) fn pointer_context() -> Option<PointerContext> {
     let mut point = POINT::default();
     // SAFETY: point is a live writable out-pointer. Use the same unscaled
     // Win32 coordinates for WindowFromPoint, not GPUI's logical cursor position.
@@ -79,12 +74,10 @@ fn window_under_pointer() -> Option<HWND> {
         return None;
     }
     // SAFETY: point is passed by value in screen coordinates.
-    let window = unsafe { WindowFromPoint(point) };
-    (!window.is_null()).then_some(window)
-}
-
-pub(crate) fn pointer_context() -> Option<PointerContext> {
-    let child = window_under_pointer()?;
+    let child = unsafe { WindowFromPoint(point) };
+    if child.is_null() {
+        return None;
+    }
     // SAFETY: child is a native HWND; GA_ROOT preserves owned popup identity.
     let window = unsafe { GetAncestor(child, GA_ROOT) };
     if window.is_null() {

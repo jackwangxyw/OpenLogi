@@ -635,6 +635,27 @@ pub fn post_scroll(delta: ScrollDelta) {
     }
 }
 
+/// What becomes of scrolling this process posts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PostedInput {
+    /// The window under the pointer receives it.
+    #[default]
+    Arrives,
+    /// Windows silently drops it, because the focused window or the one under
+    /// the pointer runs at a higher integrity level. Input from the device
+    /// itself still arrives.
+    Dropped,
+}
+
+/// Return what becomes of scrolling [`post_scroll`] posts now.
+#[must_use]
+pub fn posted_scroll() -> PostedInput {
+    cfg_select! {
+        target_os = "windows" => { windows::posted_scroll() }
+        _ => { PostedInput::Arrives }
+    }
+}
+
 /// Lifecycle phase of one synthetic smooth-scroll frame.
 ///
 /// Part of the runtime contract — the motion engine emits a balanced

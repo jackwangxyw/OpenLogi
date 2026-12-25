@@ -24,7 +24,11 @@ use openlogi_core::scroll::ScrollDelta;
 
 use super::{HeldKey, KeyPhase, ScrollQuantizer};
 
+mod integrity;
 mod keyboard_layout;
+mod route;
+
+pub(super) use route::posted_scroll;
 
 use keyboard_layout::ForegroundLayout;
 
@@ -360,6 +364,9 @@ pub(super) fn post_scroll(delta: ScrollDelta) {
     let delta = quantizer.quantize(delta, WHEEL_DELTA_F64);
     drop(quantizer);
 
+    if route::post_message(delta.x, delta.y) {
+        return;
+    }
     let mut inputs = Vec::with_capacity(2);
     if delta.y != 0 {
         inputs.push(mouse_input(MOUSEEVENTF_WHEEL, delta.y));
