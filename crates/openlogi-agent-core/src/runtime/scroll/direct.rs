@@ -5,10 +5,16 @@
 //! A ratcheting wheel scrolls whole notches only: a push that stays short of
 //! the detent falls back into the notch it came from, and its reports cancel
 //! out without scrolling anything.
+//!
+//! The wheel announces a switch made by a button, but not SmartShift letting
+//! go of the ratchet on a fast flick. The free-spin detector sees that release
+//! in the wheel's speed, and the coast scrolls as a free spin does.
 
 use std::time::{Duration, Instant};
 
 use openlogi_core::config::WheelMode;
+
+use super::free_spin::{FreeSpinDetector, WheelPhase};
 
 /// Travel from the last notch that scrolls the next one. Halfway is the top of
 /// the detent, where the wheel falls either way; past it the wheel snaps
@@ -21,10 +27,13 @@ const STEP_AT: f64 = 0.6;
 const REST: Duration = Duration::from_secs(1);
 
 /// One directly scrolled main wheel.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct DirectWheel {
     /// Signed travel from the last notch, in notches; zero in free spin.
     travel: f64,
+    /// Sees SmartShift release the ratchet while the wheel's mode still says
+    /// it ratchets.
+    release: FreeSpinDetector,
     last_report: Option<Instant>,
 }
 
@@ -37,12 +46,20 @@ impl DirectWheel {
         self.last_report = Some(at);
         if mode == WheelMode::Free {
             self.travel = 0.0;
+            self.release = FreeSpinDetector::default();
             return notches;
         }
         if rested {
             self.travel = 0.0;
         }
         self.travel += notches;
+        // A silence before this report may have ended the spin already.
+        self.release.tick(at);
+        if self.release.report(at, notches) == WheelPhase::FreeSpin {
+            // The first report of the spin also scrolls the travel the
+            // ratchet still held back.
+            return std::mem::take(&mut self.travel);
+        }
         let whole = (self.travel.abs() + 1.0 - STEP_AT).floor();
         if whole == 0.0 {
             return 0.0;
@@ -211,6 +228,116 @@ mod tests {
                 )
             })
             .collect();
+        assert_eq!(scrolled(&steps), [1.0]);
+    }
+
+    /// Turn `wheel` at `speed` notches/s from `start` for `duration`, as a
+    /// multiplier-15 wheel in ratchet mode reports it every 7.5 ms. Answers
+    /// the next poll and each report with what it scrolled.
+    fn turn(
+        wheel: &mut DirectWheel,
+        start: Instant,
+        speed: impl Fn(f64) -> f64,
+        duration: Duration,
+    ) -> (Instant, Vec<(f64, f64)>) {
+        const POLL: Duration = Duration::from_micros(7_500);
+        let (mut at, mut units) = (start, 0.0);
+        let mut turned = Vec::new();
+        while at < start + duration {
+            units += speed(at.duration_since(start).as_secs_f64()) * POLL.as_secs_f64() * 15.0;
+            let whole = units.trunc();
+            if whole != 0.0 {
+                units -= whole;
+                let notches = whole / 15.0;
+                turned.push((notches, wheel.report(at, notches, WheelMode::Ratchet)));
+            }
+            at += POLL;
+        }
+        (at, turned)
+    }
+
+    /// One slow click, 15 reports of one unit each.
+    fn slow_click(wheel: &mut DirectWheel, start: Instant) -> Vec<f64> {
+        feed(wheel, start, WheelMode::Ratchet, &[1.0 / 15.0; 15])
+    }
+
+    /// The wheel does not announce SmartShift letting go of the ratchet, so
+    /// its speed has to show it.
+    #[test]
+    fn a_flick_that_releases_the_ratchet_coasts_in_fine_steps() {
+        for direction in [1.0, -1.0] {
+            let (_, turned) = turn(
+                &mut DirectWheel::default(),
+                Instant::now(),
+                |t| direction * (200.0 - 60.0 * t),
+                Duration::from_secs(3),
+            );
+            let (reported, scrolled): (Vec<f64>, Vec<f64>) = turned[14..].iter().copied().unzip();
+            assert_eq!(
+                scrolled, reported,
+                "every report after the first 100 ms scrolls as it arrives"
+            );
+        }
+    }
+
+    #[test]
+    fn a_released_ratchet_loses_no_distance() {
+        let (_, turned) = turn(
+            &mut DirectWheel::default(),
+            Instant::now(),
+            |_| 170.0,
+            Duration::from_millis(300),
+        );
+        let (reported, scrolled) = turned.iter().fold((0.0, 0.0), |(a, b), (notches, step)| {
+            (a + notches, b + step)
+        });
+        assert!((reported - scrolled).abs() < 1e-6, "{reported} {scrolled}");
+    }
+
+    #[test]
+    fn clicks_after_a_coast_ends_scroll_whole_notches_again() {
+        let mut wheel = DirectWheel::default();
+        let (end, _) = turn(
+            &mut wheel,
+            Instant::now(),
+            |t| 200.0 - 60.0 * t,
+            Duration::from_secs(3),
+        );
+        let steps = slow_click(&mut wheel, end + Duration::from_millis(500));
+        assert_eq!(scrolled(&steps), [1.0]);
+    }
+
+    #[test]
+    fn a_click_soon_after_a_finger_stops_the_coast_scrolls_a_whole_notch() {
+        let mut wheel = DirectWheel::default();
+        let (end, _) = turn(
+            &mut wheel,
+            Instant::now(),
+            |_| 200.0,
+            Duration::from_millis(500),
+        );
+        let steps = slow_click(&mut wheel, end + Duration::from_millis(120));
+        assert_eq!(scrolled(&steps), [1.0]);
+    }
+
+    /// Quick finger strokes stay below the speed that releases the ratchet.
+    #[test]
+    fn quick_ratchet_strokes_scroll_whole_notches() {
+        let mut wheel = DirectWheel::default();
+        let mut at = Instant::now();
+        for _ in 0..5 {
+            let (end, turned) = turn(&mut wheel, at, |_| 60.0, Duration::from_millis(150));
+            assert!(turned.iter().all(|(_, step)| step.fract() == 0.0));
+            at = end + Duration::from_millis(80);
+        }
+    }
+
+    #[test]
+    fn a_spin_before_the_ratchet_engages_does_not_count_as_a_flick() {
+        let mut wheel = DirectWheel::default();
+        let start = Instant::now();
+        feed(&mut wheel, start, WheelMode::Free, &[1.6; 40]);
+        let steps = slow_click(&mut wheel, start + Duration::from_millis(330));
         assert_eq!(scrolled(&steps), [1.0]);
     }
 }
