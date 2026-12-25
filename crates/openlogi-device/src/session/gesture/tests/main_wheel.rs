@@ -62,16 +62,7 @@ type Cell<T> = Arc<Mutex<T>>;
 /// A mouse whose only capturable feature is a `0x2121` wheel with multiplier
 /// 8, `flags` capabilities and mode byte 0 starting at `mode`. The returned
 /// cells are the wheel's live mode and its ratchet, engaged at first.
-fn wheel_device(
-    flags: u8,
-    mode: u8,
-    reply: SetReply,
-) -> (
-    ScriptedRawHidChannel,
-    ReplayChannelHandle,
-    Cell<[u8; 3]>,
-    Cell<u8>,
-) {
+fn wheel_device(flags: u8, mode: u8, reply: SetReply) -> WheelDevice {
     let state = Arc::new(Mutex::new([mode, PRIORITY, RATE]));
     let ratchet = Arc::new(Mutex::new(RATCHET));
     let switch = Arc::clone(&ratchet);
@@ -148,6 +139,14 @@ fn spec(resolution: Option<ScrollResolution>, inverted: Option<bool>) -> Capture
     }
 }
 
+/// What [`wheel_device`] answers.
+type WheelDevice = (
+    ScriptedRawHidChannel,
+    ReplayChannelHandle,
+    Cell<[u8; 3]>,
+    Cell<u8>,
+);
+
 struct Armed {
     result: Result<(), CaptureError>,
     controls: ArmedControls,
@@ -157,7 +156,10 @@ struct Armed {
 }
 
 async fn arm(flags: u8, mode: u8, reply: SetReply, spec: &CaptureSpec) -> Armed {
-    let (raw, handle, mode, _) = wheel_device(flags, mode, reply);
+    arm_device(wheel_device(flags, mode, reply), spec).await
+}
+
+async fn arm_device((raw, handle, mode, _): WheelDevice, spec: &CaptureSpec) -> Armed {
     let channel = scripted_channel(raw).await;
     let device = Device::new(channel.clone(), 0xff).await.unwrap();
     let mut armed = ArmedControls::default();
@@ -429,15 +431,12 @@ async fn movement_carries_the_ratchet_state_the_wheel_last_announced() {
 /// freely, or a switch made while it slept, has to be read.
 #[tokio::test]
 async fn arming_and_waking_read_the_ratchet_state() {
-    let (raw, _handle, _mode, ratchet) = wheel_device(0, 0, SetReply::Apply);
+    let device = wheel_device(0, 0, SetReply::Apply);
+    let ratchet = Arc::clone(&device.3);
     *ratchet.lock().unwrap() = FREE_SPIN;
-    let channel = scripted_channel(raw).await;
-    let device = Device::new(channel.clone(), 0xff).await.unwrap();
-    let mut armed = ArmedControls::default();
-    arm_controls_into(&device, &channel, 0xff, &spec(None, None), &mut armed)
-        .await
-        .unwrap();
-    let capture = GestureCapture::new(armed);
+    let armed = arm_device(device, &spec(None, None)).await;
+    armed.result.unwrap();
+    let capture = GestureCapture::new(armed.controls);
     let (sink, mut inputs) = mpsc::unbounded_channel();
     let handler = capture.report_handler(0xff, sink);
     handler(&movement(true, 1, 0));

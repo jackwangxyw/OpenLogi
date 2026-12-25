@@ -40,15 +40,14 @@ pub struct DirectWheel {
 impl DirectWheel {
     /// The signed notches to scroll now for a report of `notches` at `at`.
     pub fn report(&mut self, at: Instant, notches: f64, mode: WheelMode) -> f64 {
-        let rested = self
-            .last_report
-            .is_some_and(|last| at.saturating_duration_since(last) >= REST);
-        self.last_report = Some(at);
         if mode == WheelMode::Free {
-            self.travel = 0.0;
-            self.release = FreeSpinDetector::default();
+            *self = Self::default();
             return notches;
         }
+        let rested = self
+            .last_report
+            .replace(at)
+            .is_some_and(|last| at.saturating_duration_since(last) >= REST);
         if rested {
             self.travel = 0.0;
         }

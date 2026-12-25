@@ -36,7 +36,7 @@ use hidpp::protocol::v20;
 use openlogi_core::binding::{ButtonId, GestureDirection};
 use openlogi_core::config::WheelMode;
 use tokio::sync::mpsc;
-use tracing::info;
+use tracing::{debug, info};
 
 use crate::SharedChannel;
 use crate::channel::route::DeviceRoute;
@@ -46,7 +46,6 @@ use super::capture::{ArmedCapture, Liveness, ReportingChangeStream, run_capture}
 use accum::CaptureAccum;
 pub(crate) use arm::enumerate_controls;
 use arm::{ArmedControls, ArmedThumbwheel, arm_controls};
-use main_wheel::ArmedMainWheel;
 pub use main_wheel::MainWheelDivert;
 pub(crate) use spy::SpyRestore;
 use spy::{ArmedOnboard, SpyEdges};
@@ -290,8 +289,6 @@ impl ArmedCapture for GestureCapture {
             wheel_buttons = armed.wheel_button_cids.len(),
             thumbwheel = armed.thumb.is_some(),
             main_wheel = armed.main_wheel.is_some(),
-            wheel_per_notch = armed.main_wheel.as_ref().map(|wheel| wheel.per_notch.get()),
-            wheel_mode = ?armed.main_wheel.as_ref().map(ArmedMainWheel::mode),
             spy_buttons = armed
                 .onboard
                 .as_ref()
@@ -334,7 +331,7 @@ impl ArmedCapture for GestureCapture {
         let main_wheel = armed
             .main_wheel
             .as_ref()
-            .map(|wheel| (wheel.feature_index, wheel.per_notch, wheel.live_mode()));
+            .map(|wheel| (wheel.feature_index, wheel.per_notch, wheel.mode.clone()));
         let spy = armed.onboard.as_ref().and_then(ArmedOnboard::spy);
         let spy_edges = Arc::clone(&self.spy_edges);
         spy_edges
@@ -396,7 +393,7 @@ impl ArmedCapture for GestureCapture {
                     // counts it as a setting change, so clients re-read
                     // SmartShift.
                     live_mode.set(state);
-                    info!(index = device_index, ?state, "wheel ratchet switched");
+                    debug!(index = device_index, ?state, "wheel ratchet switched");
                 } else if let Some(input) =
                     main_wheel::movement_input(event, *per_notch, live_mode.get())
                 {

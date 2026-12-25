@@ -822,11 +822,12 @@ impl ScrollEngine {
         at: Instant,
         emit: &mut impl FnMut(ScrollFrame),
     ) -> f64 {
-        let mut wheel = self.direct.remove(&source).unwrap_or_default();
-        self.cancel_source(&source, emit);
-        let step = wheel.report(at, notches, mode);
-        self.direct.insert(source, wheel);
-        step
+        self.wheels.remove(&source);
+        self.drop_motion(&source, emit);
+        self.direct
+            .entry(source)
+            .or_default()
+            .report(at, notches, mode)
     }
 
     /// One admitted main-wheel tick: eased while ratcheting, a glide once

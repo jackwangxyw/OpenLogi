@@ -1838,12 +1838,7 @@ fn each_wheel_follows_its_own_devices_momentum_settings() {
     let mut engine = ScrollEngine::default();
     let gliding = hidpp_source("mouse", 1);
     let plain = hidpp_source("other", 1);
-    let on = MomentumScrolling {
-        enabled: true,
-        ..MomentumScrolling::default()
-    }
-    .resolve()
-    .expect("momentum scrolling is on");
+    let on = momentum_engine().momentum;
     let start = Instant::now();
     let mut frames = Vec::new();
     engine.wheel_impulse(gliding.clone(), wheel(0.0, 1.0), 1.0, on, start, &mut |f| {

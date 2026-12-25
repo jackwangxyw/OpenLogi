@@ -81,7 +81,7 @@ pub(super) struct ArmedMainWheel {
     /// The resolution to restore when the wheel is handed back, when the
     /// divert switches it to high for its own reports.
     pub(super) restore_resolution: Option<WheelResolution>,
-    mode: LiveWheelMode,
+    pub(super) mode: LiveWheelMode,
 }
 
 impl ArmedMainWheel {
@@ -134,14 +134,6 @@ impl ArmedMainWheel {
         self.mode
             .set(self.feature.get_ratchet_switch_state().await?);
         Ok(())
-    }
-
-    pub(super) fn mode(&self) -> config::WheelMode {
-        self.mode.get()
-    }
-
-    pub(super) fn live_mode(&self) -> LiveWheelMode {
-        self.mode.clone()
     }
 }
 
