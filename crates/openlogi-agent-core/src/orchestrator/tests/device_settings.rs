@@ -101,11 +101,10 @@ fn configured_wheel_mode_gates_resolution_and_inversion_independently() {
     assert_eq!(configured_wheel_mode(&config, &device, true), None);
 }
 
-/// Momentum scrolling measures the diverted wheel's speed, so with it on for
-/// the device the divert asks for high-resolution reports; off, the wheel
-/// reports as before.
+/// The agent scrolls a diverted wheel by fractions of a notch with momentum
+/// scrolling on or off, so the divert always asks for high-resolution reports.
 #[test]
-fn momentum_scrolling_diverts_the_wheel_in_high_resolution() {
+fn a_smooth_wheel_is_diverted_in_high_resolution_with_or_without_momentum() {
     let mut config = Config::default();
     config.set_smooth_wheel("a", true);
     let mut device = dev("a", 1, true);
@@ -118,15 +117,9 @@ fn momentum_scrolling_diverts_the_wheel_in_high_resolution() {
             .expect("the wheel is diverted")
             .high_resolution
     };
-    assert!(!divert(&config));
+    assert!(divert(&config));
     config.app_settings.momentum_scrolling.enabled = true;
     assert!(divert(&config));
-    // The device's own setting wins over the app-wide default.
-    config.set_device_momentum_scrolling(
-        "a",
-        Some(openlogi_core::config::MomentumScrolling::default()),
-    );
-    assert!(!divert(&config), "this mouse turned it off for itself");
 }
 
 /// Smooth scrolling diverts the wheel only with the device's opt-in, its
@@ -151,7 +144,7 @@ fn the_main_wheel_is_diverted_only_with_every_gate_open() {
         Some(MainWheelDivert {
             resolution: Some(ScrollResolution::High),
             inverted: Some(true),
-            high_resolution: false,
+            high_resolution: true,
         })
     );
     assert_eq!(

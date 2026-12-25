@@ -26,7 +26,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use openlogi_core::binding::ButtonId;
-use openlogi_core::config::MomentumParams;
+use openlogi_core::config::{MomentumParams, WheelMode};
 use openlogi_core::device_order::PhysicalDeviceKey;
 use openlogi_core::scroll::ScrollDelta;
 use openlogi_hid::{
@@ -89,15 +89,20 @@ impl GestureOutputs {
         }
     }
 
-    /// Post a diverted main wheel's scroll, eased by the scroll runtime
-    /// under its device's resolved momentum-scrolling settings.
+    /// Post a diverted main wheel's scroll through the scroll runtime: eased
+    /// under its device's resolved momentum-scrolling settings, or following
+    /// the wheel directly in its `mode` without them.
     fn post_main_wheel_scroll(
         &self,
         session: &HidppSessionId,
         delta: ScrollDelta,
+        mode: WheelMode,
         momentum: Option<MomentumParams>,
     ) {
-        if let Err(direct) = self.scroll.try_hidpp_wheel_scroll(session, delta, momentum) {
+        if let Err(direct) = self
+            .scroll
+            .try_hidpp_wheel_scroll(session, delta, mode, momentum)
+        {
             // As for `post_scroll`: the wheel no longer scrolls by itself.
             // `direct` is already scaled by the wheel's sensitivity.
             openlogi_inject::post_scroll(direct);

@@ -166,7 +166,7 @@ impl ArmedControls {
             warn!(?error, "thumb-wheel re-divert after wake failed");
         }
         if let Some(wheel) = self.main_wheel.as_ref()
-            && let Err(error) = wheel.divert().await
+            && let Err(error) = wheel.rearm().await
         {
             warn!(?error, "main-wheel re-divert after wake failed");
         }

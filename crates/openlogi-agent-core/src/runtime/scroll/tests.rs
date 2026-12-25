@@ -662,14 +662,14 @@ fn smooth_output_inside_an_open_phased_gesture_stays_phased() {
 /// momentum-scrolling settings, as the dispatcher passes them for it.
 struct MomentumEngine {
     engine: ScrollEngine,
-    momentum: Option<MomentumParams>,
+    momentum: MomentumParams,
 }
 
 impl MomentumEngine {
     fn new(momentum: MomentumScrolling) -> Self {
         Self {
             engine: ScrollEngine::default(),
-            momentum: momentum.resolve(),
+            momentum: momentum.resolve().expect("momentum scrolling is on"),
         }
     }
 
@@ -879,26 +879,46 @@ fn a_free_spin_scrolls_by_momentum_and_a_finger_stop_ends_it_at_once() {
     assert!(settling.is_empty(), "settling tick scrolled: {settling:?}");
 }
 
-/// Momentum scrolling off: the smoothed wheel eases in ticks exactly as any
-/// other wheel, however fast it spins.
+/// Switching momentum scrolling off mid-glide stops the glide at the wheel's
+/// next report, which the page follows directly.
 #[test]
-fn momentum_scrolling_off_eases_every_tick_in_ticks() {
-    let mut engine = MomentumEngine::new(MomentumScrolling::default());
+fn switching_momentum_scrolling_off_ends_the_glide() {
+    let mut engine = momentum_engine();
+    let source = hidpp_source("mouse", 1);
     let mut frames = Vec::new();
-    drive_wheel(
+    let at = drive_wheel(
         &mut engine,
-        &hidpp_source("mouse", 1),
+        &source,
         Instant::now(),
         |_| 200.0,
         Duration::from_millis(400),
         &mut frames,
     );
-    assert!(!frames.is_empty());
-    assert!(
-        frames
-            .iter()
-            .all(|f| f.kind != FrameKind::Glide && f.unit == FrameUnit::Ticks)
-    );
+    assert!(frames.iter().any(|f| f.kind == FrameKind::Glide));
+    frames.clear();
+    let step = engine.follow_wheel(source, 0.125, WheelMode::Free, at, &mut |f| frames.push(f));
+    assert_eq!(step.to_bits(), 0.125_f64.to_bits());
+    // Momentum scrolling's frames stay off the shared stream, so there is no
+    // gesture to cancel either.
+    assert!(frames.is_empty(), "the glide stops: {frames:?}");
+    assert_eq!(engine.next_deadline(), None, "nothing is left running");
+}
+
+/// Travel counted for a session that ended does not carry into the next one.
+#[test]
+fn cancelling_a_session_forgets_a_half_pushed_notch() {
+    let mut engine = ScrollEngine::default();
+    let source = hidpp_source("mouse", 1);
+    let at = Instant::now();
+    let push = |engine: &mut ScrollEngine| {
+        engine.follow_wheel(source.clone(), 0.5, WheelMode::Ratchet, at, &mut |_| {})
+    };
+    assert_eq!(push(&mut engine).to_bits(), 0.0_f64.to_bits());
+    engine.cancel_session(&HidppSessionId::with_epoch("mouse", 1), &mut |_| {});
+    assert_eq!(push(&mut engine).to_bits(), 0.0_f64.to_bits());
+    engine.cancel_all(&mut |_| {});
+    assert_eq!(push(&mut engine).to_bits(), 0.0_f64.to_bits());
+    assert_eq!(push(&mut engine).to_bits(), 1.0_f64.to_bits());
 }
 
 #[test]
@@ -1812,7 +1832,7 @@ fn slow_strokes_after_a_spent_glide_and_a_catch_still_scroll() {
 }
 
 /// Each wheel follows the settings its own reports carry: a mouse with
-/// momentum scrolling off keeps easing in ticks beside one that glides.
+/// momentum scrolling off scrolls directly beside one that eases.
 #[test]
 fn each_wheel_follows_its_own_devices_momentum_settings() {
     let mut engine = ScrollEngine::default();
@@ -1822,17 +1842,21 @@ fn each_wheel_follows_its_own_devices_momentum_settings() {
         enabled: true,
         ..MomentumScrolling::default()
     }
-    .resolve();
+    .resolve()
+    .expect("momentum scrolling is on");
     let start = Instant::now();
     let mut frames = Vec::new();
     engine.wheel_impulse(gliding.clone(), wheel(0.0, 1.0), 1.0, on, start, &mut |f| {
         frames.push(f);
     });
-    engine.wheel_impulse(plain.clone(), wheel(0.0, 1.0), 1.0, None, start, &mut |f| {
+    let step = engine.follow_wheel(plain.clone(), 1.0, WheelMode::Free, start, &mut |f| {
         frames.push(f);
     });
+    assert_eq!(step.to_bits(), 1.0_f64.to_bits());
+    assert!(frames.is_empty(), "nothing cancelled or eased: {frames:?}");
     assert!(engine.wheels.contains_key(&gliding));
     assert!(!engine.wheels.contains_key(&plain));
     assert!(engine.pixels_for(&gliding).is_some());
     assert_eq!(engine.pixels_for(&plain), None);
+    assert!(engine.next_deadline().is_some(), "the other wheel eases on");
 }

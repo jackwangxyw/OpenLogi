@@ -4,7 +4,7 @@
 
 use hidpp::channel::HidppChannel;
 use hidpp::nibble::U4;
-use openlogi_core::config::ScrollResolution;
+use openlogi_core::config::{ScrollResolution, WheelMode};
 
 use super::*;
 use crate::replay::ReplayChannelHandle;
@@ -17,6 +17,9 @@ const HAS_INVERT: u8 = 0x08;
 const DIVERTED: u8 = 0x01;
 const HIGH_RES: u8 = 0x02;
 const INVERTED: u8 = 0x04;
+/// Ratchet switch states, as `getRatchetSwitchState` and its event carry them.
+const FREE_SPIN: u8 = 0;
+const RATCHET: u8 = 1;
 /// Firmware-owned mode bytes (priority, rate) every write must carry back.
 const PRIORITY: u8 = 0x05;
 const RATE: u8 = 0x07;
@@ -53,9 +56,12 @@ fn invalid_argument(request: &[u8], response: &mut [u8]) {
     response[5] = 0x02;
 }
 
+/// Device state a test reads and changes while the scripted wheel uses it.
+type Cell<T> = Arc<Mutex<T>>;
+
 /// A mouse whose only capturable feature is a `0x2121` wheel with multiplier
 /// 8, `flags` capabilities and mode byte 0 starting at `mode`. The returned
-/// cell is the wheel's live mode.
+/// cells are the wheel's live mode and its ratchet, engaged at first.
 fn wheel_device(
     flags: u8,
     mode: u8,
@@ -63,9 +69,12 @@ fn wheel_device(
 ) -> (
     ScriptedRawHidChannel,
     ReplayChannelHandle,
-    Arc<Mutex<[u8; 3]>>,
+    Cell<[u8; 3]>,
+    Cell<u8>,
 ) {
     let state = Arc::new(Mutex::new([mode, PRIORITY, RATE]));
+    let ratchet = Arc::new(Mutex::new(RATCHET));
+    let switch = Arc::clone(&ratchet);
     let wheel = Arc::clone(&state);
     let responder = move |request: &[u8]| {
         let mut response = vec![0; 20];
@@ -105,6 +114,7 @@ fn wheel_device(
                 }
                 SetReply::FailWrites => unreachable!("a failed write never reaches the wheel"),
             },
+            (HIRES, 3) => response[4] = *switch.lock().unwrap(),
             _ => panic!("unexpected capture request: {request:02x?}"),
         }
         Some(response)
@@ -114,7 +124,7 @@ fn wheel_device(
     } else {
         ScriptedRawHidChannel::with_dynamic_responder(responder)
     };
-    (raw, handle, state)
+    (raw, handle, state, ratchet)
 }
 
 /// Every `setWheelMode` request's three mode bytes.
@@ -147,7 +157,7 @@ struct Armed {
 }
 
 async fn arm(flags: u8, mode: u8, reply: SetReply, spec: &CaptureSpec) -> Armed {
-    let (raw, handle, mode) = wheel_device(flags, mode, reply);
+    let (raw, handle, mode, _) = wheel_device(flags, mode, reply);
     let channel = scripted_channel(raw).await;
     let device = Device::new(channel.clone(), 0xff).await.unwrap();
     let mut armed = ArmedControls::default();
@@ -374,13 +384,67 @@ async fn movement_reports_reach_the_dispatcher_as_main_wheel_input() {
             CapturedInput::MainWheel {
                 delta: 16,
                 per_notch: per_notch(8),
+                mode: WheelMode::Ratchet,
             },
             CapturedInput::MainWheel {
                 delta: -1,
                 per_notch: per_notch(1),
+                mode: WheelMode::Ratchet,
             },
         ]
     );
+}
+
+/// The mode each main-wheel input in `inputs` carries.
+fn modes(inputs: &mut mpsc::UnboundedReceiver<CapturedInput>) -> Vec<WheelMode> {
+    std::iter::from_fn(|| inputs.try_recv().ok())
+        .map(|input| match input {
+            CapturedInput::MainWheel { mode, .. } => mode,
+            other => panic!("unexpected input: {other:?}"),
+        })
+        .collect()
+}
+
+/// SmartShift releases and engages the ratchet mid-scroll: every movement
+/// carries the mode the wheel last announced.
+#[tokio::test]
+async fn movement_carries_the_ratchet_state_the_wheel_last_announced() {
+    let armed = arm(0, 0, SetReply::Apply, &spec(None, None)).await;
+    armed.result.unwrap();
+    let capture = GestureCapture::new(armed.controls);
+    let (sink, mut inputs) = mpsc::unbounded_channel();
+    let handler = capture.report_handler(0xff, sink);
+    handler(&movement(true, 1, 0));
+    handler(&wheel_event(1, &[FREE_SPIN]));
+    handler(&movement(true, 1, 0));
+    handler(&wheel_event(1, &[RATCHET]));
+    handler(&movement(true, 1, 0));
+    assert_eq!(
+        modes(&mut inputs),
+        [WheelMode::Ratchet, WheelMode::Free, WheelMode::Ratchet]
+    );
+}
+
+/// The wheel announces only changes, so arming on a wheel already spinning
+/// freely, or a switch made while it slept, has to be read.
+#[tokio::test]
+async fn arming_and_waking_read_the_ratchet_state() {
+    let (raw, _handle, _mode, ratchet) = wheel_device(0, 0, SetReply::Apply);
+    *ratchet.lock().unwrap() = FREE_SPIN;
+    let channel = scripted_channel(raw).await;
+    let device = Device::new(channel.clone(), 0xff).await.unwrap();
+    let mut armed = ArmedControls::default();
+    arm_controls_into(&device, &channel, 0xff, &spec(None, None), &mut armed)
+        .await
+        .unwrap();
+    let capture = GestureCapture::new(armed);
+    let (sink, mut inputs) = mpsc::unbounded_channel();
+    let handler = capture.report_handler(0xff, sink);
+    handler(&movement(true, 1, 0));
+    *ratchet.lock().unwrap() = RATCHET;
+    assert!(capture.rearm().await);
+    handler(&movement(true, 1, 0));
+    assert_eq!(modes(&mut inputs), [WheelMode::Free, WheelMode::Ratchet]);
 }
 
 async fn restore_outcome(armed: Armed) -> (CaptureSessionOutcome, ReplayChannelHandle) {

@@ -13,8 +13,10 @@
 //! scrolling from a SmartShift free spin, the page glides off at the speed
 //! the wheel was spun (the `glide` model) and slows along one
 //! [`GlideCurve`], and a finger stopping the wheel ends the glide at once.
-//! Off, the wheel eases exactly as any other wheel does.
+//! Off, a diverted main wheel is not eased at all: the page follows it
+//! directly (`direct`).
 
+mod direct;
 mod free_spin;
 mod glide;
 mod reverse_lock;
@@ -27,10 +29,11 @@ use std::collections::hash_map::Entry;
 use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
 
-use openlogi_core::config::MomentumParams;
+use openlogi_core::config::{MomentumParams, WheelMode};
 use openlogi_core::scroll::{GlideCurve, ScrollDelta};
 use openlogi_inject::SmoothScrollPhase;
 
+use self::direct::DirectWheel;
 use self::free_spin::{FreeSpinDetector, WheelPhase};
 use self::reverse_lock::{Admit, ReverseLock};
 use crate::runtime::HidppSessionId;
@@ -472,6 +475,8 @@ struct ScrollEngine {
     /// Smoothed main wheels under momentum scrolling, each with its device's
     /// settings, its free-spin detector and, while it glides, its glide.
     wheels: HashMap<ScrollSource, WheelState>,
+    /// Diverted main wheels the page follows directly.
+    direct: HashMap<ScrollSource, DirectWheel>,
 }
 
 /// One smoothed main wheel's momentum-scrolling state.
@@ -759,29 +764,20 @@ impl ScrollEngine {
 
     /// One smoothed main-wheel impulse of `notches` raw wheel notches.
     ///
-    /// `momentum` is the settings of the wheel's device, `None` while momentum
-    /// scrolling is off for it. Without momentum scrolling it eases as any
-    /// impulse does, and the wheel's glide state is dropped. With it, a
-    /// single step back right after a finger stops a free spin is held as a
-    /// possible spring-back, ratchet scrolling still eases, and once the
-    /// detector sees a free spin the page glides off at the wheel's speed
-    /// instead.
+    /// `momentum` is the settings of the wheel's device. A single step back
+    /// right after a finger stops a free spin is held as a possible
+    /// spring-back, ratchet scrolling eases, and once the detector sees a
+    /// free spin the page glides off at the wheel's speed instead.
     fn wheel_impulse(
         &mut self,
         source: ScrollSource,
         impulse: WheelDelta,
         notches: f64,
-        momentum: Option<MomentumParams>,
+        momentum: MomentumParams,
         at: Instant,
         emit: &mut impl FnMut(ScrollFrame),
     ) {
-        let Some(momentum) = momentum else {
-            // Off for this wheel's device: it eases exactly as any other
-            // wheel from this tick on.
-            self.wheels.remove(&source);
-            self.impulse(source, impulse, at, emit);
-            return;
-        };
+        self.direct.remove(&source);
         if notches == 0.0 {
             self.impulse(source, impulse, at, emit);
             return;
@@ -813,6 +809,24 @@ impl ScrollEngine {
                 }
             }
         }
+    }
+
+    /// The signed notches to scroll now for a report of `notches` from a main
+    /// wheel the page follows directly. A motion the wheel still has running,
+    /// from before its momentum scrolling was switched off, is cancelled.
+    fn follow_wheel(
+        &mut self,
+        source: ScrollSource,
+        notches: f64,
+        mode: WheelMode,
+        at: Instant,
+        emit: &mut impl FnMut(ScrollFrame),
+    ) -> f64 {
+        let mut wheel = self.direct.remove(&source).unwrap_or_default();
+        self.cancel_source(&source, emit);
+        let step = wheel.report(at, notches, mode);
+        self.direct.insert(source, wheel);
+        step
     }
 
     /// One admitted main-wheel tick: eased while ratcheting, a glide once
@@ -1132,6 +1146,7 @@ impl ScrollEngine {
         emit: &mut impl FnMut(ScrollFrame),
     ) {
         self.wheels.retain(|source, _| !cancelled(source));
+        self.direct.retain(|source, _| !cancelled(source));
         let before = (self.active.len(), self.phased.len());
         self.active.retain(|source, _| !cancelled(source));
         self.phased.retain(|source, _| !cancelled(source));
@@ -1143,6 +1158,7 @@ impl ScrollEngine {
 
     fn cancel_all(&mut self, emit: &mut impl FnMut(ScrollFrame)) {
         self.wheels.clear();
+        self.direct.clear();
         self.active.clear();
         self.phased.clear();
         self.output.cancel(emit);

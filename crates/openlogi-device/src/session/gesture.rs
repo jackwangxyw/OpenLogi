@@ -34,8 +34,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use hidpp::feature::hires_wheel::{self, HiResWheelEvent};
 use hidpp::protocol::v20;
 use openlogi_core::binding::{ButtonId, GestureDirection};
+use openlogi_core::config::WheelMode;
 use tokio::sync::mpsc;
-use tracing::{debug, info};
+use tracing::info;
 
 use crate::SharedChannel;
 use crate::channel::route::DeviceRoute;
@@ -45,6 +46,7 @@ use super::capture::{ArmedCapture, Liveness, ReportingChangeStream, run_capture}
 use accum::CaptureAccum;
 pub(crate) use arm::enumerate_controls;
 use arm::{ArmedControls, ArmedThumbwheel, arm_controls};
+use main_wheel::ArmedMainWheel;
 pub use main_wheel::MainWheelDivert;
 pub(crate) use spy::SpyRestore;
 use spy::{ArmedOnboard, SpyEdges};
@@ -114,6 +116,8 @@ pub enum CapturedInput {
         /// Units of `delta` per wheel notch: 1 for a low-resolution report,
         /// the wheel's `0x2121` multiplier for a high-resolution one.
         per_notch: NonZeroU8,
+        /// Whether the wheel was ratcheting or spinning freely.
+        mode: WheelMode,
     },
     /// The device power-cycled with buttons held. Their presses are over, but
     /// nobody let go: they end without the action a release would run.
@@ -286,6 +290,8 @@ impl ArmedCapture for GestureCapture {
             wheel_buttons = armed.wheel_button_cids.len(),
             thumbwheel = armed.thumb.is_some(),
             main_wheel = armed.main_wheel.is_some(),
+            wheel_per_notch = armed.main_wheel.as_ref().map(|wheel| wheel.per_notch.get()),
+            wheel_mode = ?armed.main_wheel.as_ref().map(ArmedMainWheel::mode),
             spy_buttons = armed
                 .onboard
                 .as_ref()
@@ -328,7 +334,7 @@ impl ArmedCapture for GestureCapture {
         let main_wheel = armed
             .main_wheel
             .as_ref()
-            .map(|wheel| (wheel.feature_index, wheel.per_notch));
+            .map(|wheel| (wheel.feature_index, wheel.per_notch, wheel.live_mode()));
         let spy = armed.onboard.as_ref().and_then(ArmedOnboard::spy);
         let spy_edges = Arc::clone(&self.spy_edges);
         spy_edges
@@ -382,15 +388,18 @@ impl ArmedCapture for GestureCapture {
                 }
                 return;
             }
-            if let Some((idx, per_notch)) = main_wheel
-                && let Some(event) = hires_wheel::decode_event(msg, device_index, idx)
+            if let Some((idx, per_notch, live_mode)) = &main_wheel
+                && let Some(event) = hires_wheel::decode_event(msg, device_index, *idx)
             {
                 if let HiResWheelEvent::RatchetSwitch(state) = event {
                     // Not input. The inventory's listener on this channel
                     // counts it as a setting change, so clients re-read
                     // SmartShift.
-                    debug!(index = device_index, ?state, "wheel ratchet switched");
-                } else if let Some(input) = main_wheel::movement_input(event, per_notch) {
+                    live_mode.set(state);
+                    info!(index = device_index, ?state, "wheel ratchet switched");
+                } else if let Some(input) =
+                    main_wheel::movement_input(event, *per_notch, live_mode.get())
+                {
                     let _ = sink.send(input);
                 }
             }

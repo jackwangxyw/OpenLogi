@@ -9,14 +9,16 @@
 
 use std::num::NonZeroU8;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use hidpp::channel::HidppChannel;
 use hidpp::feature::CreatableFeature as _;
 use hidpp::feature::hires_wheel::{
-    HiResWheelEvent, HiResWheelFeature, WheelEventTarget, WheelMode, WheelResolution,
+    HiResWheelEvent, HiResWheelFeature, WheelEventTarget, WheelMode, WheelRatchetState,
+    WheelResolution,
 };
 use hidpp::protocol::v20::Hidpp20Error;
-use openlogi_core::config::ScrollResolution;
+use openlogi_core::config::{self, ScrollResolution};
 
 use super::CapturedInput;
 
@@ -39,6 +41,34 @@ pub struct MainWheelDivert {
     pub high_resolution: bool,
 }
 
+/// Whether the wheel currently ratchets, shared with the report handler on the
+/// channel's read thread. The wheel announces every switch, so a read is only
+/// needed where one may have been missed: at arming and after a power cycle.
+#[derive(Clone, Debug)]
+pub(super) struct LiveWheelMode(Arc<AtomicBool>);
+
+impl LiveWheelMode {
+    fn new(state: WheelRatchetState) -> Self {
+        Self(Arc::new(AtomicBool::new(Self::ratchets(state))))
+    }
+
+    fn ratchets(state: WheelRatchetState) -> bool {
+        state == WheelRatchetState::Ratchet
+    }
+
+    pub(super) fn set(&self, state: WheelRatchetState) {
+        self.0.store(Self::ratchets(state), Ordering::Relaxed);
+    }
+
+    pub(super) fn get(&self) -> config::WheelMode {
+        if self.0.load(Ordering::Relaxed) {
+            config::WheelMode::Ratchet
+        } else {
+            config::WheelMode::Free
+        }
+    }
+}
+
 /// The diverted main wheel of an armed session.
 pub(super) struct ArmedMainWheel {
     pub(super) feature: HiResWheelFeature,
@@ -51,6 +81,7 @@ pub(super) struct ArmedMainWheel {
     /// The resolution to restore when the wheel is handed back, when the
     /// divert switches it to high for its own reports.
     pub(super) restore_resolution: Option<WheelResolution>,
+    mode: LiveWheelMode,
 }
 
 impl ArmedMainWheel {
@@ -78,9 +109,11 @@ impl ArmedMainWheel {
         } else {
             None
         };
+        let mode = LiveWheelMode::new(feature.get_ratchet_switch_state().await?);
         Ok(Self {
             feature,
             feature_index,
+            mode,
             divert,
             restore_resolution,
             // A wheel reporting no multiplier cannot report in high
@@ -92,6 +125,23 @@ impl ArmedMainWheel {
     /// Divert the wheel's movement reports to HID++.
     pub(super) async fn divert(&self) -> Result<(), Hidpp20Error> {
         divert(&self.feature, self.divert).await
+    }
+
+    /// Divert again after a power cycle, which may also have switched the
+    /// ratchet while nothing listened.
+    pub(super) async fn rearm(&self) -> Result<(), Hidpp20Error> {
+        self.divert().await?;
+        self.mode
+            .set(self.feature.get_ratchet_switch_state().await?);
+        Ok(())
+    }
+
+    pub(super) fn mode(&self) -> config::WheelMode {
+        self.mode.get()
+    }
+
+    pub(super) fn live_mode(&self) -> LiveWheelMode {
+        self.mode.clone()
     }
 }
 
@@ -193,6 +243,7 @@ fn documented(mode: WheelMode) -> (WheelEventTarget, WheelResolution, bool) {
 pub(super) fn movement_input(
     event: HiResWheelEvent,
     per_notch: NonZeroU8,
+    mode: config::WheelMode,
 ) -> Option<CapturedInput> {
     let HiResWheelEvent::WheelMovement(movement) = event else {
         return None;
@@ -206,5 +257,6 @@ pub(super) fn movement_input(
             WheelResolution::High => per_notch,
             _ => NonZeroU8::MIN,
         },
+        mode,
     })
 }

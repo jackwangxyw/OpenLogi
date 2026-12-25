@@ -8,7 +8,7 @@ use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use openlogi_core::config::{MomentumParams, VerticalScrollSensitivity};
+use openlogi_core::config::{MomentumParams, VerticalScrollSensitivity, WheelMode};
 use openlogi_core::scroll::ScrollDelta;
 use tracing::warn;
 
@@ -96,16 +96,25 @@ enum ScrollOutputMode {
     Phased {
         at: Instant,
     },
-    /// Eased whatever the app-wide smoothing setting: a diverted main wheel,
-    /// whose own per-device switch asked for smoothing by diverting it.
+    /// Eased whatever the app-wide smoothing setting: a diverted main wheel
+    /// under its device's momentum scrolling.
     Eased {
         at: Instant,
         /// The raw signed wheel notches before sensitivity scaling, which
         /// momentum scrolling's free-spin detector measures speed in.
         notches: f64,
-        /// The momentum-scrolling settings of the wheel's device, resolved;
-        /// `None` while momentum scrolling is off for it.
-        momentum: Option<MomentumParams>,
+        /// The momentum-scrolling settings of the wheel's device, resolved.
+        momentum: MomentumParams,
+    },
+    /// Following the wheel with no easing, whatever the app-wide smoothing
+    /// setting: a diverted main wheel without momentum scrolling.
+    Follow {
+        at: Instant,
+        /// The raw signed wheel notches, which a ratcheting wheel's whole
+        /// notches are counted in before `sensitivity` scales them.
+        notches: f64,
+        sensitivity: f64,
+        mode: WheelMode,
     },
     Direct,
 }
@@ -141,18 +150,9 @@ impl ScrollInput {
     /// recognizers need.
     fn output_under(&self, smoothing: bool) -> ScrollOutputMode {
         match (self.output, &self.source) {
-            (
-                ScrollOutputMode::Eased {
-                    at,
-                    notches,
-                    momentum,
-                },
-                _,
-            ) => ScrollOutputMode::Eased {
-                at,
-                notches,
-                momentum,
-            },
+            (output @ (ScrollOutputMode::Eased { .. } | ScrollOutputMode::Follow { .. }), _) => {
+                output
+            }
             (
                 ScrollOutputMode::Smooth { at } | ScrollOutputMode::Phased { at },
                 ScrollSource::Hidpp(..),
@@ -311,11 +311,12 @@ impl ScrollInputHandle {
 
     /// Queue one diverted main-wheel impulse from an active HID++ session.
     ///
-    /// Always eased, whatever the app-wide smoothing setting says: the
-    /// device's own smooth-wheel switch is what diverted the wheel. The
-    /// vertical distance is scaled by the main-wheel sensitivity, as the hook
-    /// scales a native wheel. `momentum` is the device's resolved
-    /// momentum-scrolling settings, `None` while it is off for the device.
+    /// The app-wide smoothing setting has no say: the device's own
+    /// smooth-wheel switch is what diverted the wheel. With `momentum`, the
+    /// device's resolved momentum-scrolling settings, the impulse is eased;
+    /// without, the page follows the wheel directly, in whole notches while
+    /// `mode` says it ratchets. The vertical distance is scaled by the
+    /// main-wheel sensitivity, as the hook scales a native wheel.
     ///
     /// # Errors
     ///
@@ -328,24 +329,36 @@ impl ScrollInputHandle {
         &self,
         session: &HidppSessionId,
         delta: ScrollDelta,
+        mode: WheelMode,
         momentum: Option<MomentumParams>,
     ) -> Result<(), ScrollDelta> {
         let Ok(impulse) = WheelDelta::try_from(delta) else {
             return Err(delta);
         };
-        let multiplier = self.preferences.vertical_sensitivity().scroll_multiplier();
-        let Some(scaled) = impulse.with_vertical_scale(multiplier) else {
+        let sensitivity = self.preferences.vertical_sensitivity().scroll_multiplier();
+        let Some(scaled) = impulse.with_vertical_scale(sensitivity) else {
             return Err(delta);
+        };
+        let at = Instant::now();
+        let notches = impulse.y;
+        let output = match momentum {
+            Some(momentum) => ScrollOutputMode::Eased {
+                at,
+                notches,
+                momentum,
+            },
+            None => ScrollOutputMode::Follow {
+                at,
+                notches,
+                sensitivity,
+                mode,
+            },
         };
         let queued = self.accepting.load(Ordering::Acquire)
             && self.try_enqueue(
                 ScrollSource::Hidpp(session.clone(), HidppWheel::Main),
                 scaled,
-                ScrollOutputMode::Eased {
-                    at: Instant::now(),
-                    notches: impulse.y,
-                    momentum,
-                },
+                output,
             );
         if queued { Ok(()) } else { Err(scaled.into()) }
     }
@@ -589,6 +602,21 @@ fn run_worker(
                             emit_smooth,
                         );
                     }
+                    ScrollOutputMode::Follow {
+                        at,
+                        notches,
+                        sensitivity,
+                        mode,
+                    } => {
+                        let step =
+                            engine.follow_wheel(input.source, notches, mode, at, emit_smooth);
+                        if step != 0.0 {
+                            emit_direct(WheelDelta {
+                                x: 0.0,
+                                y: step * sensitivity,
+                            });
+                        }
+                    }
                     ScrollOutputMode::Phased { at } => {
                         engine.phased_impulse(input.source, input.impulse, at, emit_smooth);
                     }
@@ -727,16 +755,32 @@ mod tests {
         assert!(matches!(queued.output, ScrollOutputMode::Phased { .. }));
     }
 
-    /// The device's own switch diverted the wheel to ease it, so its input
-    /// eases and takes the main-wheel sensitivity under either app-wide
-    /// smoothing setting, at submission and after a toggle while queued.
+    /// The settings of a mouse with momentum scrolling on.
+    fn momentum_on() -> MomentumParams {
+        openlogi_core::config::MomentumScrolling {
+            enabled: true,
+            ..Default::default()
+        }
+        .resolve()
+        .expect("sanity: an enabled setting resolves")
+    }
+
+    /// The device's own switch diverted the wheel, so under momentum
+    /// scrolling its input eases and takes the main-wheel sensitivity under
+    /// either app-wide smoothing setting, at submission and after a toggle
+    /// while queued.
     #[test]
     fn a_diverted_main_wheel_is_eased_and_scaled_whatever_the_app_setting() {
         for smoothing in [false, true] {
             let (input, receiver, _controls) = standalone_input(1, preferences(smoothing, 7));
             let session = HidppSessionId::with_epoch("mouse-a", 7);
             assert_eq!(
-                input.try_hidpp_wheel_scroll(&session, ScrollDelta::wheel_ticks(0.0, 2.0), None),
+                input.try_hidpp_wheel_scroll(
+                    &session,
+                    ScrollDelta::wheel_ticks(0.0, 2.0),
+                    WheelMode::Ratchet,
+                    Some(momentum_on()),
+                ),
                 Ok(())
             );
             let queued = queued_input(&receiver);
@@ -759,21 +803,84 @@ mod tests {
     fn a_diverted_main_wheel_carries_its_devices_momentum_settings() {
         let (input, receiver, _controls) = standalone_input(1, preferences(true, 14));
         let session = HidppSessionId::with_epoch("mouse-a", 7);
-        let on = openlogi_core::config::MomentumScrolling {
-            enabled: true,
-            ..Default::default()
+        let on = momentum_on();
+        input
+            .try_hidpp_wheel_scroll(
+                &session,
+                ScrollDelta::wheel_ticks(0.0, 1.0),
+                WheelMode::Ratchet,
+                Some(on),
+            )
+            .expect("the main wheel's tick is queued");
+        assert!(matches!(
+            queued_input(&receiver).output_under(true),
+            ScrollOutputMode::Eased { momentum: carried, .. } if carried == on
+        ));
+    }
+
+    /// What the worker scrolls for `reports` of a diverted main wheel without
+    /// momentum scrolling, submitted at half sensitivity.
+    fn followed(
+        smoothing: bool,
+        reports: &[(f64, WheelMode)],
+    ) -> (Vec<ScrollFrame>, Vec<WheelDelta>) {
+        let preferences = preferences(smoothing, 7);
+        let (input, commands, controls) = standalone_input(reports.len(), Arc::clone(&preferences));
+        let generation = Arc::clone(&input.generation);
+        let session = HidppSessionId::with_epoch("mouse-a", 1);
+        for &(notches, mode) in reports {
+            assert_eq!(
+                input.try_hidpp_wheel_scroll(
+                    &session,
+                    ScrollDelta::wheel_ticks(0.0, notches),
+                    mode,
+                    None,
+                ),
+                Ok(())
+            );
         }
-        .resolve();
-        assert!(on.is_some(), "sanity: an enabled setting resolves");
-        for momentum in [on, None] {
-            input
-                .try_hidpp_wheel_scroll(&session, ScrollDelta::wheel_ticks(0.0, 1.0), momentum)
-                .expect("the main wheel's tick is queued");
-            let queued = queued_input(&receiver);
-            assert!(matches!(
-                queued.output_under(true),
-                ScrollOutputMode::Eased { momentum: carried, .. } if carried == momentum
-            ));
+        drop(input);
+        let mut frames = Vec::new();
+        let mut direct = Vec::new();
+        run_worker(
+            |deadline| receive_command(&commands, deadline),
+            &controls,
+            &generation,
+            &preferences,
+            &mut |frame| frames.push(frame),
+            &mut |delta| direct.push(delta),
+        );
+        (frames, direct)
+    }
+
+    /// Without momentum scrolling a free-spinning wheel moves the page by
+    /// each report as it arrives, with no eased frames trailing behind it.
+    #[test]
+    fn a_free_spinning_main_wheel_scrolls_each_report_directly() {
+        for smoothing in [false, true] {
+            let (frames, direct) = followed(
+                smoothing,
+                &[(0.125, WheelMode::Free), (2.0, WheelMode::Free)],
+            );
+            assert!(frames.is_empty(), "no easing: {frames:?}");
+            assert_eq!(
+                direct,
+                [
+                    WheelDelta { x: 0.0, y: 0.0625 },
+                    WheelDelta { x: 0.0, y: 1.0 }
+                ]
+            );
+        }
+    }
+
+    /// A ratcheting wheel scrolls once per click: whole notches are counted
+    /// before the sensitivity scales them, and nothing scrolls in between.
+    #[test]
+    fn a_ratcheting_main_wheel_scrolls_once_per_click() {
+        for smoothing in [false, true] {
+            let (frames, direct) = followed(smoothing, &[(0.125, WheelMode::Ratchet); 16]);
+            assert!(frames.is_empty(), "no easing: {frames:?}");
+            assert_eq!(direct, [WheelDelta { x: 0.0, y: 0.5 }; 2]);
         }
     }
 
@@ -786,27 +893,30 @@ mod tests {
         let session = HidppSessionId::with_epoch("mouse-a", 7);
         let pixels = ScrollDelta::pixels(0.0, 1.0);
         assert_eq!(
-            input.try_hidpp_wheel_scroll(&session, pixels, None),
+            input.try_hidpp_wheel_scroll(&session, pixels, WheelMode::Ratchet, None),
             Err(pixels)
         );
         let zero = ScrollDelta::wheel_ticks(0.0, 0.0);
         assert_eq!(
-            input.try_hidpp_wheel_scroll(&session, zero, None),
+            input.try_hidpp_wheel_scroll(&session, zero, WheelMode::Ratchet, None),
             Err(zero)
         );
 
         let tick = ScrollDelta::wheel_ticks(0.0, 2.0);
         let scaled = ScrollDelta::wheel_ticks(0.0, 1.0);
-        assert_eq!(input.try_hidpp_wheel_scroll(&session, tick, None), Ok(()));
         assert_eq!(
-            input.try_hidpp_wheel_scroll(&session, tick, None),
+            input.try_hidpp_wheel_scroll(&session, tick, WheelMode::Ratchet, None),
+            Ok(())
+        );
+        assert_eq!(
+            input.try_hidpp_wheel_scroll(&session, tick, WheelMode::Ratchet, None),
             Err(scaled),
             "a full queue hands back the scaled distance"
         );
         queued_input(&receiver);
         input.accepting.store(false, Ordering::Release);
         assert_eq!(
-            input.try_hidpp_wheel_scroll(&session, tick, None),
+            input.try_hidpp_wheel_scroll(&session, tick, WheelMode::Ratchet, None),
             Err(scaled),
             "a stopped runtime hands back the scaled distance"
         );
@@ -1191,7 +1301,12 @@ mod tests {
         let session = HidppSessionId::with_epoch("mouse-a", 7);
         assert!(input.try_hidpp_scroll(&session, ScrollDelta::wheel_ticks(1.0, 0.0)));
         input
-            .try_hidpp_wheel_scroll(&session, ScrollDelta::wheel_ticks(0.0, 1.0), None)
+            .try_hidpp_wheel_scroll(
+                &session,
+                ScrollDelta::wheel_ticks(0.0, 1.0),
+                WheelMode::Ratchet,
+                None,
+            )
             .expect("the main wheel's tick is queued");
         let source = |command| match command {
             Ok(ScrollCommand::Input(input)) => input.source,

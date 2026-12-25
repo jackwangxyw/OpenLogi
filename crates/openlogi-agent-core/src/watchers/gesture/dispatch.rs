@@ -273,7 +273,11 @@ impl InputDispatcher {
                 delta,
                 per_notch,
             } => self.dispatch_held_wheel(session, plan, button, delta, per_notch),
-            CapturedInput::MainWheel { delta, per_notch } => self.outputs.post_main_wheel_scroll(
+            CapturedInput::MainWheel {
+                delta,
+                per_notch,
+                mode,
+            } => self.outputs.post_main_wheel_scroll(
                 session,
                 main_wheel_scroll(
                     delta,
@@ -281,6 +285,7 @@ impl InputDispatcher {
                     plan.invert_wheel,
                     openlogi_inject::natural_scrolling(),
                 ),
+                mode,
                 plan.momentum.resolve(),
             ),
             CapturedInput::Interrupted => self.cancel_session(session),
