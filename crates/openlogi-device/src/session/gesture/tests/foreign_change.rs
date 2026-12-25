@@ -178,7 +178,13 @@ impl Session {
                 registry: &registry,
                 device_io,
             };
-            run_capture_session(route, spec, host).await
+            run_capture_session(
+                route,
+                spec,
+                watch::channel(MainWheelReports::default()).1,
+                host,
+            )
+            .await
         });
         Self { shutdown, task }
     }

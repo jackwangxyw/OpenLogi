@@ -355,7 +355,7 @@ fn observer_thread(
 
 fn publish_current(callback: &ActivationCallback, changes: &mut ForegroundChanges) {
     let current = Backend::frontmost_app();
-    if !changes.observe(current.as_ref(), Backend::posted_input()) {
+    if !changes.observe(current.as_ref()) {
         return;
     }
     if catch_unwind(AssertUnwindSafe(|| callback(current))).is_err() {

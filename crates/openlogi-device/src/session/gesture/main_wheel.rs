@@ -8,8 +8,7 @@
 //! and otherwise leaves the wheel native.
 
 use std::num::NonZeroU8;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use hidpp::channel::HidppChannel;
 use hidpp::feature::CreatableFeature as _;
@@ -41,27 +40,70 @@ pub struct MainWheelDivert {
     pub high_resolution: bool,
 }
 
+/// Where the main wheel's movement reports go while a session owns the wheel.
+/// Changing it leaves the session's other controls alone.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MainWheelReports {
+    /// To the agent, which posts the scrolling.
+    #[default]
+    Diverted,
+    /// To the OS, for a window that would not receive what the agent posts.
+    Native,
+}
+
 /// Whether the wheel currently ratchets, shared with the report handler on the
 /// channel's read thread. The wheel announces every switch, so a read is only
-/// needed where one may have been missed: at arming and after a power cycle.
-#[derive(Clone, Debug)]
-pub(super) struct LiveWheelMode(Arc<AtomicBool>);
+/// needed where one may have been missed: before the session listens, while
+/// the wheel reported natively, and after a power cycle.
+///
+/// A wheel without a switch keeps the initial state, ratcheting.
+#[derive(Clone, Debug, Default)]
+pub(super) struct LiveWheelMode(Arc<Mutex<Ratchet>>);
+
+#[derive(Debug)]
+struct Ratchet {
+    state: WheelRatchetState,
+    /// How many switches the wheel has announced.
+    announced: u64,
+}
+
+impl Default for Ratchet {
+    fn default() -> Self {
+        Self {
+            state: WheelRatchetState::Ratchet,
+            announced: 0,
+        }
+    }
+}
 
 impl LiveWheelMode {
-    fn new(state: WheelRatchetState) -> Self {
-        Self(Arc::new(AtomicBool::new(Self::ratchets(state))))
+    fn ratchet(&self) -> MutexGuard<'_, Ratchet> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn ratchets(state: WheelRatchetState) -> bool {
-        state == WheelRatchetState::Ratchet
-    }
-
+    /// Record a switch the wheel announced.
     pub(super) fn set(&self, state: WheelRatchetState) {
-        self.0.store(Self::ratchets(state), Ordering::Relaxed);
+        let mut ratchet = self.ratchet();
+        ratchet.state = state;
+        ratchet.announced += 1;
+    }
+
+    /// How many switches the wheel has announced, for [`Self::settle`].
+    pub(super) fn announced(&self) -> u64 {
+        self.ratchet().announced
+    }
+
+    /// Record a `state` read from the wheel, asked for after `asked`
+    /// announcements. One that arrived since is at least as new.
+    pub(super) fn settle(&self, asked: u64, state: WheelRatchetState) {
+        let mut ratchet = self.ratchet();
+        if ratchet.announced == asked {
+            ratchet.state = state;
+        }
     }
 
     pub(super) fn get(&self) -> config::WheelMode {
-        if self.0.load(Ordering::Relaxed) {
+        if self.ratchet().state == WheelRatchetState::Ratchet {
             config::WheelMode::Ratchet
         } else {
             config::WheelMode::Free
@@ -81,6 +123,8 @@ pub(super) struct ArmedMainWheel {
     /// The resolution to restore when the wheel is handed back, when the
     /// divert switches it to high for its own reports.
     pub(super) restore_resolution: Option<WheelResolution>,
+    /// Whether the ratchet can be switched, and so its state read.
+    has_switch: bool,
     pub(super) mode: LiveWheelMode,
 }
 
@@ -109,17 +153,19 @@ impl ArmedMainWheel {
         } else {
             None
         };
-        let mode = LiveWheelMode::new(feature.get_ratchet_switch_state().await?);
-        Ok(Self {
+        let wheel = Self {
             feature,
             feature_index,
-            mode,
+            mode: LiveWheelMode::default(),
+            has_switch: capabilities.has_switch,
             divert,
             restore_resolution,
             // A wheel reporting no multiplier cannot report in high
             // resolution; one unit per notch keeps its reports exact anyway.
             per_notch: NonZeroU8::new(capabilities.multiplier).unwrap_or(NonZeroU8::MIN),
-        })
+        };
+        wheel.read_ratchet().await?;
+        Ok(wheel)
     }
 
     /// Divert the wheel's movement reports to HID++.
@@ -127,12 +173,37 @@ impl ArmedMainWheel {
         divert(&self.feature, self.divert).await
     }
 
-    /// Divert again after a power cycle, which may also have switched the
-    /// ratchet while nothing listened.
-    pub(super) async fn rearm(&self) -> Result<(), Hidpp20Error> {
-        self.divert().await?;
-        self.mode
-            .set(self.feature.get_ratchet_switch_state().await?);
+    /// Bring the wheel in line with `reports`. Diverting also reads the
+    /// ratchet, which may have switched while nothing listened.
+    pub(super) async fn follow(&self, reports: MainWheelReports) -> Result<(), Hidpp20Error> {
+        match reports {
+            MainWheelReports::Diverted => {
+                self.divert().await?;
+                self.read_ratchet().await
+            }
+            MainWheelReports::Native => self.report_natively().await,
+        }
+    }
+
+    /// Hand the movement reports to native HID in the configured mode, which a
+    /// power cycle drops and nothing else writes while a session owns the
+    /// wheel.
+    async fn report_natively(&self) -> Result<(), Hidpp20Error> {
+        let current = self.feature.get_wheel_mode().await?;
+        let mut request = diverted_mode(current, self.divert);
+        request.target = WheelEventTarget::Native;
+        if let Some(resolution) = self.restore_resolution {
+            request.resolution = resolution;
+        }
+        write_mode(&self.feature, current, request).await
+    }
+
+    async fn read_ratchet(&self) -> Result<(), Hidpp20Error> {
+        if self.has_switch {
+            let asked = self.mode.announced();
+            let state = self.feature.get_ratchet_switch_state().await?;
+            self.mode.settle(asked, state);
+        }
         Ok(())
     }
 }
@@ -145,7 +216,16 @@ pub(super) async fn divert(
     divert: MainWheelDivert,
 ) -> Result<(), Hidpp20Error> {
     let current = feature.get_wheel_mode().await?;
-    let request = diverted_mode(current, divert);
+    write_mode(feature, current, diverted_mode(current, divert)).await
+}
+
+/// Write `request` unless the wheel's `current` mode already matches it, and
+/// check the echo.
+async fn write_mode(
+    feature: &HiResWheelFeature,
+    current: WheelMode,
+    request: WheelMode,
+) -> Result<(), Hidpp20Error> {
     if documented(current) == documented(request) {
         return Ok(());
     }

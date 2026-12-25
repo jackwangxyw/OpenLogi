@@ -26,9 +26,9 @@ use crate::watchers::host_switch::HostSwitchLink;
 pub(super) fn configured_wheel_mode(
     config: &Config,
     dev: &AgentDevice,
-    may_post_scrolling: bool,
+    os_mouse_hook_available: bool,
 ) -> Option<WheelModeChange> {
-    if main_wheel_divert(config, dev, may_post_scrolling).is_some() {
+    if main_wheel_divert(config, dev, os_mouse_hook_available).is_some() {
         return None;
     }
     let (resolution, inverted) = wheel_settings(config, dev)?;
@@ -40,16 +40,15 @@ pub(super) fn configured_wheel_mode(
 /// write; `None` leaves the wheel native.
 ///
 /// Diverting needs the device's opt-in, its `0x2121` wheel, and an agent that
-/// may post the scrolling in the wheel's place (`may_post_scrolling`): the
-/// mouse hook running (on macOS, Accessibility granted), a frontmost
-/// application that takes posted input, and mouse capture not switched off.
-/// Logi Options+ keeps the wheel native without Accessibility the same way.
+/// may post the scrolling in the wheel's place: the mouse hook running (on
+/// macOS, Accessibility granted) and mouse capture not switched off. Logi
+/// Options+ keeps the wheel native without Accessibility the same way.
 pub(super) fn main_wheel_divert(
     config: &Config,
     dev: &AgentDevice,
-    may_post_scrolling: bool,
+    os_mouse_hook_available: bool,
 ) -> Option<MainWheelDivert> {
-    let wanted = may_post_scrolling
+    let wanted = os_mouse_hook_available
         && config.app_settings.capture_mouse_events
         && config.device_enabled(&dev.config_key)
         && config.smooth_wheel(&dev.config_key)

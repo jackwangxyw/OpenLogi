@@ -664,20 +664,20 @@ pub fn frontmost_application() -> Option<ForegroundApp> {
     Backend::frontmost_app()
 }
 
-/// What becomes of input this process posts to the frontmost application.
+/// What becomes of scrolling this process posts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PostedInput {
-    /// The application receives it.
+    /// The window it is meant for receives it.
     #[default]
     Arrives,
-    /// Windows silently drops it: the application runs at a higher integrity
-    /// level, as Task Manager and anything run as administrator do. Input from
-    /// the device itself still reaches it.
+    /// Windows silently drops it: a window at a higher integrity level is in
+    /// the way, as Task Manager and anything run as administrator are. Input
+    /// from the device itself still arrives.
     Dropped,
 }
 
-/// Return what becomes of input this process posts to the frontmost
-/// application. [`watch_frontmost_application_changes`] reports its changes.
+/// Return what becomes of scrolling this process posts now, given the focused
+/// window and the one under the pointer.
 #[must_use]
 pub fn posted_input() -> PostedInput {
     Backend::posted_input()

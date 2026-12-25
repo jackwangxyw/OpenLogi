@@ -35,7 +35,7 @@ use hidpp::feature::hires_wheel::{self, HiResWheelEvent};
 use hidpp::protocol::v20;
 use openlogi_core::binding::{ButtonId, GestureDirection};
 use openlogi_core::config::WheelMode;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tracing::{debug, info};
 
 use crate::SharedChannel;
@@ -46,7 +46,7 @@ use super::capture::{ArmedCapture, Liveness, ReportingChangeStream, run_capture}
 use accum::CaptureAccum;
 pub(crate) use arm::enumerate_controls;
 use arm::{ArmedControls, ArmedThumbwheel, arm_controls};
-pub use main_wheel::MainWheelDivert;
+pub use main_wheel::{MainWheelDivert, MainWheelReports};
 pub(crate) use spy::SpyRestore;
 use spy::{ArmedOnboard, SpyEdges};
 pub use spy::{HostMode, OnboardTarget, SlotRoute};
@@ -224,7 +224,9 @@ pub struct CaptureSpec {
 /// for `route`: sharing that connection avoids splitting HID++ replies and
 /// input reports across two readers, and a registry miss
 /// ([`CaptureError::DeviceNotFound`]) is retried by the caller after a later
-/// inventory publication. Diverts whichever of those controls the device
+/// inventory publication. `wheel_reports` moves a diverted main wheel between
+/// the agent and the OS while the session runs, without touching its other
+/// controls. Diverts whichever of those controls the device
 /// exposes, and listens. Returns once `host.shutdown` fires (or its sender is
 /// dropped). A normal stop restores every diverted control before returning;
 /// transport replacement or loss may return
@@ -233,6 +235,7 @@ pub struct CaptureSpec {
 pub async fn run_capture_session(
     route: DeviceRoute,
     spec: CaptureSpec,
+    wheel_reports: watch::Receiver<MainWheelReports>,
     host: CaptureHost<'_>,
 ) -> Result<CaptureSessionOutcome, CaptureSessionFailure> {
     let shared = host.channel_for(&route)?;
@@ -247,7 +250,12 @@ pub async fn run_capture_session(
     {
         let _ = host.sink.send(CapturedInput::HostModeEntered);
     }
-    Ok(run_capture(shared, GestureCapture::new(armed), host).await)
+    Ok(run_capture(
+        shared,
+        GestureCapture::new(armed).following(wheel_reports),
+        host,
+    )
+    .await)
 }
 
 /// Gesture capture as [`run_capture`] drives it: the armed controls, and the
@@ -261,15 +269,28 @@ struct GestureCapture {
     /// Behind a `Mutex` for the same reason as `accum`.
     thumb_status: Arc<Mutex<RotationStatus>>,
     spy_edges: Arc<Mutex<SpyEdges>>,
+    /// Where the owner wants the main wheel's reports. [`ArmedCapture::retarget`]
+    /// marks a value seen when it applies it.
+    wheel_reports: watch::Receiver<MainWheelReports>,
 }
 
 impl GestureCapture {
+    /// Follow `wheel_reports` once the session listens. The current value
+    /// counts as a request too: it may ask for a native wheel, and the ratchet
+    /// may have switched since arming read it.
+    fn following(mut self, mut wheel_reports: watch::Receiver<MainWheelReports>) -> Self {
+        wheel_reports.mark_changed();
+        self.wheel_reports = wheel_reports;
+        self
+    }
+
     fn new(armed: ArmedControls) -> Self {
         Self {
             armed,
             accum: Arc::default(),
             thumb_status: Arc::new(Mutex::new(RotationStatus::Inactive)),
             spy_edges: Arc::default(),
+            wheel_reports: watch::channel(MainWheelReports::default()).1,
         }
     }
 }
@@ -418,7 +439,26 @@ impl ArmedCapture for GestureCapture {
     }
 
     async fn rearm(&self) -> bool {
-        self.armed.rearm().await
+        let reports = *self.wheel_reports.borrow();
+        self.armed.rearm(reports).await
+    }
+
+    async fn retarget_requested(&self) {
+        // A clone starts at the version this session last applied, so waiting
+        // on it leaves that version for `retarget` to mark seen.
+        let mut request = self.wheel_reports.clone();
+        if self.armed.main_wheel.is_none() || request.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+
+    async fn retarget(&mut self) -> Result<(), CaptureError> {
+        let reports = *self.wheel_reports.borrow_and_update();
+        if let Some(wheel) = &self.armed.main_wheel {
+            wheel.follow(reports).await?;
+            debug!(?reports, "main wheel reports moved");
+        }
+        Ok(())
     }
 
     fn armed_reporting(&self) -> Option<(&ReprogControlsV4, &[ArmedReporting])> {

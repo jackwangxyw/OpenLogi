@@ -13,10 +13,22 @@ use windows_sys::Win32::System::Threading::{
     OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
+use crate::PostedInput;
+
+/// What becomes of input posted while `processes` own the windows it depends
+/// on. A window that could not be identified is taken to receive it.
+pub(super) fn posted_past(processes: [Option<u32>; 2]) -> PostedInput {
+    if processes.into_iter().flatten().any(outranks_this_process) {
+        PostedInput::Dropped
+    } else {
+        PostedInput::Arrives
+    }
+}
+
 /// Whether process `pid` runs at a higher integrity level than this one, as an
 /// elevated application does. Windows silently drops input `SendInput` posts
 /// to such a process.
-pub(super) fn outranks_this_process(pid: u32) -> bool {
+fn outranks_this_process(pid: u32) -> bool {
     match (integrity_level(pid), integrity_level(std::process::id())) {
         (Ok(theirs), Ok(ours)) => theirs > ours,
         // Windows guards a process above this one from being read at all.
@@ -84,6 +96,16 @@ mod tests {
     #[test]
     fn a_process_does_not_outrank_itself() {
         assert!(!outranks_this_process(std::process::id()));
+    }
+
+    #[test]
+    fn a_focused_or_hovered_window_above_this_process_drops_posted_input() {
+        const SYSTEM: Option<u32> = Some(4);
+        let own = Some(std::process::id());
+        assert_eq!(posted_past([own, own]), PostedInput::Arrives);
+        assert_eq!(posted_past([None, None]), PostedInput::Arrives);
+        assert_eq!(posted_past([SYSTEM, own]), PostedInput::Dropped);
+        assert_eq!(posted_past([own, SYSTEM]), PostedInput::Dropped);
     }
 
     /// Process 4 is the System process, above even an elevated test run.

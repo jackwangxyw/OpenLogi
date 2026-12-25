@@ -206,6 +206,7 @@ pub(crate) fn spawn_hidpp_watchers(
     let gesture = watchers::gesture::spawn(
         &shared.capture_plans,
         shared.device_access(),
+        watchers::wheel_reports::spawn(),
         GestureOutputs::new(
             inputs.dispatcher.clone(),
             inputs.scroll_input.clone(),

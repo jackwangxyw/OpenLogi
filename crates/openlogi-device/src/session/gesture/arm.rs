@@ -13,7 +13,7 @@ use openlogi_core::binding::ButtonId;
 use tracing::{debug, info, warn};
 
 use super::CaptureSpec;
-use super::main_wheel::{self, ArmedMainWheel, MainWheelDivert};
+use super::main_wheel::{self, ArmedMainWheel, MainWheelDivert, MainWheelReports};
 use super::spy::{self, ArmedOnboard};
 use crate::reprog_controls::{self, ReprogControlsV4};
 use crate::session::capture::{ReportingChangeStream, open_device, subscribe_reporting_changes};
@@ -145,7 +145,7 @@ impl ArmedControls {
     }
 
     /// Reapply volatile diversion after a wireless reconnect broadcast.
-    pub(super) async fn rearm(&self) -> bool {
+    pub(super) async fn rearm(&self, wheel_reports: MainWheelReports) -> bool {
         if let Some(rc) = self.reprog.as_ref() {
             for &reporting in &self.reporting {
                 if let Err(error) = rc
@@ -166,9 +166,9 @@ impl ArmedControls {
             warn!(?error, "thumb-wheel re-divert after wake failed");
         }
         if let Some(wheel) = self.main_wheel.as_ref()
-            && let Err(error) = wheel.rearm().await
+            && let Err(error) = wheel.follow(wheel_reports).await
         {
-            warn!(?error, "main-wheel re-divert after wake failed");
+            warn!(?error, "re-arming the main wheel after wake failed");
         }
         // A half-applied host mode mutes buttons with no spy to replace them.
         match self.onboard.as_ref() {

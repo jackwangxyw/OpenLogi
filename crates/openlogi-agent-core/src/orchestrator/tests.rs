@@ -10,7 +10,6 @@ use super::{
     settings_moved, stable_id, wheel_inverted,
 };
 use crate::hardware::WheelModeChange;
-use crate::watchers::foreground_app::ForegroundUpdate;
 use crate::watchers::keyboard::KeyboardSpec;
 use openlogi_core::app::ForegroundApp;
 use openlogi_core::binding::{Action, Binding, ButtonId, GridKey};

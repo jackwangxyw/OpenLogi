@@ -13,6 +13,8 @@ use crate::replay::ReplayChannelHandle;
 const HIRES: u8 = 3;
 /// `getWheelCapabilities` flag: the wheel can invert natively.
 const HAS_INVERT: u8 = 0x08;
+/// `getWheelCapabilities` flag: the wheel has a ratchet it can switch.
+const HAS_SWITCH: u8 = 0x04;
 /// Mode byte 0 bits.
 const DIVERTED: u8 = 0x01;
 const HIGH_RES: u8 = 0x02;
@@ -39,6 +41,9 @@ enum SetReply {
     /// Answer every request, the capability read included, with
     /// `InvalidArgument`.
     RefuseReads,
+    /// Apply every write, and switch the ratchet to free spin right after
+    /// answering the first read of its state.
+    SwitchAfterRead,
     /// Fail every `setWheelMode` at the transport, before the wheel sees it.
     FailWrites,
 }
@@ -91,7 +96,7 @@ fn wheel_device(flags: u8, mode: u8, reply: SetReply) -> WheelDevice {
                 SetReply::IgnoreHandBack if request[4] & DIVERTED == 0 => {
                     response[4..7].copy_from_slice(&*mode);
                 }
-                SetReply::Apply | SetReply::IgnoreHandBack => {
+                SetReply::Apply | SetReply::IgnoreHandBack | SetReply::SwitchAfterRead => {
                     mode.copy_from_slice(&request[4..7]);
                     response[4..7].copy_from_slice(&*mode);
                 }
@@ -105,7 +110,14 @@ fn wheel_device(flags: u8, mode: u8, reply: SetReply) -> WheelDevice {
                 }
                 SetReply::FailWrites => unreachable!("a failed write never reaches the wheel"),
             },
-            (HIRES, 3) => response[4] = *switch.lock().unwrap(),
+            (HIRES, 3) if flags & HAS_SWITCH == 0 => invalid_argument(request, &mut response),
+            (HIRES, 3) => {
+                let mut ratchet = switch.lock().unwrap();
+                response[4] = *ratchet;
+                if matches!(reply, SetReply::SwitchAfterRead) {
+                    *ratchet = FREE_SPIN;
+                }
+            }
             _ => panic!("unexpected capture request: {request:02x?}"),
         }
         Some(response)
@@ -431,7 +443,7 @@ async fn movement_carries_the_ratchet_state_the_wheel_last_announced() {
 /// freely, or a switch made while it slept, has to be read.
 #[tokio::test]
 async fn arming_and_waking_read_the_ratchet_state() {
-    let device = wheel_device(0, 0, SetReply::Apply);
+    let device = wheel_device(HAS_SWITCH, 0, SetReply::Apply);
     let ratchet = Arc::clone(&device.3);
     *ratchet.lock().unwrap() = FREE_SPIN;
     let armed = arm_device(device, &spec(None, None)).await;
@@ -532,7 +544,7 @@ async fn rearm_after_wake_diverts_the_wheel_again() {
     .await;
     armed.result.as_ref().unwrap();
     *armed.mode.lock().unwrap() = [0, PRIORITY, RATE];
-    armed.controls.rearm().await;
+    armed.controls.rearm(MainWheelReports::Diverted).await;
     assert_eq!(
         mode_writes(&armed.handle),
         [
@@ -595,4 +607,206 @@ async fn a_high_resolution_divert_hands_back_the_configured_resolution() {
         mode_writes(&handle),
         [[DIVERTED | HIGH_RES, PRIORITY, RATE], [0, PRIORITY, RATE]]
     );
+}
+
+/// A running capture session on a wheel with a ratchet switch.
+struct Running {
+    handle: ReplayChannelHandle,
+    incoming: mpsc::UnboundedSender<Vec<u8>>,
+    inputs: mpsc::UnboundedReceiver<CapturedInput>,
+    reports: watch::Sender<MainWheelReports>,
+    mode: Cell<[u8; 3]>,
+    ratchet: Cell<u8>,
+    shutdown: oneshot::Sender<CaptureSessionStop>,
+    task: tokio::task::JoinHandle<Result<CaptureSessionOutcome, CaptureSessionFailure>>,
+}
+
+impl Running {
+    async fn start(spec: CaptureSpec, reports: MainWheelReports, reply: SetReply) -> Self {
+        let (raw, handle, mode, ratchet) = wheel_device(HAS_SWITCH | HAS_INVERT, 0, reply);
+        let incoming = raw.incoming_sender();
+        let route = DeviceRoute::Direct {
+            vendor_id: 0x046d,
+            product_id: 0xb034,
+        };
+        let registry = ChannelRegistry::default();
+        registry.replace_node(
+            NodeId::from("mouse-node".to_owned()),
+            [route.clone()],
+            scripted_channel(raw).await,
+        );
+        let (shutdown, shutdown_rx) = oneshot::channel();
+        let (reports, wheel_reports) = watch::channel(reports);
+        let (sink, inputs) = mpsc::unbounded_channel();
+        let task = tokio::spawn(async move {
+            let (_signal, device_io) = crate::device_io_channel();
+            let host = CaptureHost {
+                sink,
+                shutdown: shutdown_rx,
+                channel_slot: Arc::new(std::sync::RwLock::new(None)),
+                registry: &registry,
+                device_io,
+            };
+            run_capture_session(route, spec, wheel_reports, host).await
+        });
+        Self {
+            handle,
+            incoming,
+            inputs,
+            reports,
+            mode,
+            ratchet,
+            shutdown,
+            task,
+        }
+    }
+
+    /// Wait until the wheel's mode byte 0 is `expected`.
+    async fn wheel_reaches(&self, expected: u8) {
+        self.until("the wheel mode", || {
+            self.mode.lock().unwrap()[0] == expected
+        })
+        .await;
+    }
+
+    async fn until(&self, what: &str, done: impl Fn() -> bool) {
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while !done() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the session never reached {what}"));
+    }
+
+    /// Turn the wheel until a movement is reported with `expected`. The session
+    /// may not listen yet, or the answer to a ratchet read be on its way.
+    async fn moves_in(&mut self, expected: WheelMode) {
+        // One high-resolution unit up, in one period.
+        let mut movement = vec![0; 20];
+        movement[..7].copy_from_slice(&[0x11, 0xff, HIRES, 0x00, 0x11, 0, 1]);
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while !modes(&mut self.inputs).contains(&expected) {
+                self.incoming.send(movement.clone()).unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("no movement was reported in {expected:?}"));
+    }
+
+    async fn stop(self) {
+        self.shutdown.send(CaptureSessionStop::Shutdown).unwrap();
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(2), self.task)
+            .await
+            .expect("the session stops")
+            .expect("the session task does not panic");
+        assert!(matches!(outcome, Ok(CaptureSessionOutcome::Restored)));
+    }
+}
+
+fn smooth(inverted: Option<bool>) -> CaptureSpec {
+    CaptureSpec {
+        divert_main_wheel: Some(MainWheelDivert {
+            resolution: Some(ScrollResolution::Low),
+            inverted,
+            high_resolution: true,
+        }),
+        ..CaptureSpec::default()
+    }
+}
+
+/// A wheel without a ratchet switch refuses the read of its state. It still
+/// scrolls smoothly.
+#[tokio::test]
+async fn a_wheel_without_a_ratchet_switch_is_diverted_and_never_asked_for_its_state() {
+    let armed = arm(0, 0, SetReply::Apply, &spec(None, None)).await;
+    armed.result.unwrap();
+    assert!(armed.controls.main_wheel.is_some());
+    assert!(armed.controls.rearm(MainWheelReports::Diverted).await);
+    assert_eq!(*armed.mode.lock().unwrap(), [DIVERTED, PRIORITY, RATE]);
+    assert!(
+        armed
+            .handle
+            .written_reports()
+            .iter()
+            .all(|report| report[2] != HIRES || report[3] >> 4 != 3)
+    );
+}
+
+/// Nothing hears the wheel announce a switch until the session listens, so
+/// one made while it arms has to be read once it does.
+#[tokio::test]
+async fn a_ratchet_switched_while_arming_is_noticed() {
+    let mut session = Running::start(
+        smooth(None),
+        MainWheelReports::Diverted,
+        SetReply::SwitchAfterRead,
+    )
+    .await;
+    session.moves_in(WheelMode::Free).await;
+    session.stop().await;
+}
+
+/// The session hands only the wheel over: it keeps running, so its buttons
+/// stay captured, and the wheel gets its configured native mode.
+#[tokio::test]
+async fn a_running_session_hands_the_wheel_over_and_takes_it_back() {
+    let mut session = Running::start(
+        smooth(Some(true)),
+        MainWheelReports::Diverted,
+        SetReply::Apply,
+    )
+    .await;
+    session.wheel_reaches(DIVERTED | HIGH_RES | INVERTED).await;
+    session.reports.send_replace(MainWheelReports::Native);
+    session.wheel_reaches(INVERTED).await;
+    // Read again when the wheel comes back.
+    *session.ratchet.lock().unwrap() = FREE_SPIN;
+    session.reports.send_replace(MainWheelReports::Diverted);
+    session.wheel_reaches(DIVERTED | HIGH_RES | INVERTED).await;
+    session.moves_in(WheelMode::Free).await;
+    assert!(!session.task.is_finished());
+    session.stop().await;
+}
+
+#[tokio::test]
+async fn a_session_started_with_a_native_wheel_leaves_it_native() {
+    let session = Running::start(smooth(None), MainWheelReports::Native, SetReply::Apply).await;
+    session
+        .until("a hand-back", || {
+            mode_writes(&session.handle).last() == Some(&[0, PRIORITY, RATE])
+        })
+        .await;
+    session.stop().await;
+}
+
+/// A power cycle drops the configured native mode along with the divert, and
+/// nothing else writes it while the session owns the wheel.
+#[tokio::test]
+async fn waking_with_a_native_wheel_restores_its_configured_mode() {
+    let armed = arm(HAS_INVERT, 0, SetReply::Apply, &smooth(Some(true))).await;
+    armed.result.unwrap();
+    let mode = Arc::clone(&armed.mode);
+    let (_reports, wheel_reports) = watch::channel(MainWheelReports::Native);
+    let mut capture = GestureCapture::new(armed.controls).following(wheel_reports);
+    capture.retarget().await.unwrap();
+    assert_eq!(*mode.lock().unwrap(), [INVERTED, PRIORITY, RATE]);
+    *mode.lock().unwrap() = [0, PRIORITY, RATE];
+    assert!(capture.rearm().await);
+    assert_eq!(*mode.lock().unwrap(), [INVERTED, PRIORITY, RATE]);
+}
+
+/// A switch announced while a read is in flight is newer than its answer.
+#[test]
+fn a_ratchet_read_does_not_undo_a_switch_announced_meanwhile() {
+    use hidpp::feature::hires_wheel::WheelRatchetState;
+    let mode = crate::session::gesture::main_wheel::LiveWheelMode::default();
+    let asked = mode.announced();
+    mode.set(WheelRatchetState::Freespin);
+    mode.settle(asked, WheelRatchetState::Ratchet);
+    assert_eq!(mode.get(), WheelMode::Free);
+    let asked = mode.announced();
+    mode.settle(asked, WheelRatchetState::Ratchet);
+    assert_eq!(mode.get(), WheelMode::Ratchet);
 }

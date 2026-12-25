@@ -32,7 +32,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use openlogi_core::config::FunctionKey;
 
 use super::cursor::{MonitorDpi, PhysicalCursorPosition};
-use super::integrity::outranks_this_process;
+use super::integrity::posted_past;
 use super::scroll_direction::ScrollDirection;
 use super::worker::{WorkerEvent, WorkerPhase, WorkerStatus};
 use crate::{
@@ -173,11 +173,10 @@ impl HookBackend for Backend {
     }
 
     fn posted_input() -> PostedInput {
-        if frontmost_process().is_some_and(outranks_this_process) {
-            PostedInput::Dropped
-        } else {
-            PostedInput::Arrives
-        }
+        // Windows drops the wheel for every window while the focused one is
+        // elevated, whatever the pointer is over. The hovered window is the
+        // one meant to receive it, so it counts as well.
+        posted_past([frontmost_process(), super::pointer::hovered_process()])
     }
 
     fn cursor_position() -> Option<CursorPosition> {

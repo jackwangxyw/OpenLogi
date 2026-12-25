@@ -1162,9 +1162,9 @@ async fn host_rearm_reports_a_spy_that_did_not_start() {
         .await
         .unwrap();
 
-    assert!(armed.rearm().await);
+    assert!(armed.rearm(MainWheelReports::Diverted).await);
     spy_fails.store(true, std::sync::atomic::Ordering::Relaxed);
-    assert!(!armed.rearm().await);
+    assert!(!armed.rearm(MainWheelReports::Diverted).await);
 }
 
 /// A session that puts the mouse in host mode says so, so the agent writes
@@ -1220,7 +1220,13 @@ async fn a_host_mode_session_reports_entering_host_mode() {
             registry: &registry,
             device_io,
         };
-        run_capture_session(route, spec, host).await
+        run_capture_session(
+            route,
+            spec,
+            watch::channel(MainWheelReports::default()).1,
+            host,
+        )
+        .await
     });
 
     let input = tokio::time::timeout(std::time::Duration::from_secs(2), inputs.recv())
@@ -1443,7 +1449,7 @@ async fn rearm_in_host_mode_keeps_the_original_baseline() {
     let armed = arm(&channel, &three_slot_host_spec()).await;
     mouse.lock().unwrap().take_seen();
 
-    assert!(armed.rearm().await);
+    assert!(armed.rearm(MainWheelReports::Diverted).await);
     assert!(
         mouse
             .lock()
@@ -1470,7 +1476,7 @@ async fn rearm_after_a_power_cycle_takes_the_fresh_mapping() {
         mouse.mapping = vec![1, 2, 0, 0, 7];
     }
 
-    assert!(armed.rearm().await);
+    assert!(armed.rearm(MainWheelReports::Diverted).await);
 
     let restore = armed.onboard.as_ref().unwrap().restore().unwrap();
     assert!(restore.restore_on(&channel, 0xff).await);
@@ -1486,7 +1492,7 @@ async fn rearm_finding_our_own_table_onboard_keeps_the_original_baseline() {
     let armed = arm(&channel, &three_slot_host_spec()).await;
     mouse.lock().unwrap().mode = MODE_ONBOARD;
 
-    assert!(armed.rearm().await);
+    assert!(armed.rearm(MainWheelReports::Diverted).await);
 
     let restore = armed.onboard.as_ref().unwrap().restore().unwrap();
     assert!(restore.restore_on(&channel, 0xff).await);
@@ -1522,7 +1528,7 @@ async fn a_failed_reread_after_a_power_cycle_keeps_the_held_baseline() {
         mouse.fault = Fault::GetMapping;
     }
 
-    assert!(armed.rearm().await);
+    assert!(armed.rearm(MainWheelReports::Diverted).await);
 
     let restore = armed.onboard.as_ref().unwrap().restore().unwrap();
     assert!(restore.restore_on(&channel, 0xff).await);

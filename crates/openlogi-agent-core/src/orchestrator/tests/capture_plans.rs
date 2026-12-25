@@ -4,7 +4,6 @@ use std::collections::BTreeSet;
 
 use openlogi_core::device_order::PhysicalDeviceKey;
 use openlogi_hid::reprog_controls::BACK_CIDS;
-use openlogi_hook::PostedInput;
 
 use super::*;
 use crate::runtime::PointerSelection;
@@ -196,52 +195,6 @@ fn published_plans_divert_the_main_wheel_only_while_the_hook_runs() {
     orch.set_os_mouse_hook_available(false);
     orch.rebuild();
     assert_eq!(main_wheel(&orch), None);
-}
-
-/// Input the agent posts never reaches an elevated window, so the wheel goes
-/// back to scrolling natively while one is in front, with the native mode the
-/// configuration gives it.
-#[test]
-fn the_main_wheel_is_native_while_the_front_window_drops_posted_input() {
-    let mut config = Config::default();
-    config.set_smooth_wheel("a", true);
-    config.set_scroll_resolution("a", Some(ScrollResolution::Low));
-    let mut device = dev("a", 1, true);
-    device.capabilities = Some(Capabilities {
-        hires_wheel: true,
-        ..Capabilities::default()
-    });
-    let mut orch = orchestrator(config);
-    orch.devices = vec![device];
-    orch.set_os_mouse_hook_available(true);
-    let diverted = |orch: &Orchestrator| {
-        let plans = orch.shared.capture_plans.borrow();
-        let plan = plans.plans().first().expect("the online device is planned");
-        plan.target.spec.divert_main_wheel.is_some()
-    };
-    let front = |posted_input| ForegroundUpdate {
-        app: Some(ForegroundApp::unnamed("cmd.exe".into())),
-        posted_input,
-    };
-
-    orch.set_foreground(front(PostedInput::Arrives));
-    assert!(diverted(&orch));
-    assert_eq!(orch.wheel_mode_change(&orch.devices[0]), None);
-
-    // The same application, run as administrator.
-    orch.set_foreground(front(PostedInput::Dropped));
-    assert!(!diverted(&orch));
-    assert_eq!(
-        orch.wheel_mode_change(&orch.devices[0]),
-        Some(crate::hardware::WheelModeChange::Resolution(
-            ScrollResolution::Low
-        ))
-    );
-    orch.rebuild();
-    assert!(!diverted(&orch), "a rebuild keeps the wheel native");
-
-    orch.set_foreground(front(PostedInput::Arrives));
-    assert!(diverted(&orch));
 }
 
 #[test]
