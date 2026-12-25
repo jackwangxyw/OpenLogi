@@ -14,47 +14,65 @@ use std::time::{Duration, Instant};
 
 use openlogi_core::config::WheelMode;
 
-use super::free_spin::{FreeSpinDetector, WheelPhase};
+use super::free_spin::{FreeSpinDetector, StopReason, WheelPhase};
 
 /// Travel from the last notch that scrolls the next one. Halfway is the top of
 /// the detent, where the wheel falls either way; past it the wheel snaps
 /// forward by itself. The margin over one half keeps a wheel trembling at the
 /// top from scrolling back and forth.
 const STEP_AT: f64 = 0.6;
-/// A ratcheting wheel left alone this long is resting in a notch, so whatever
-/// travel is still counted is error, such as the unknown position the ratchet
-/// engaged at.
+/// A ratcheting wheel left alone this long is resting in a notch, or a finger
+/// is holding it between two.
 const REST: Duration = Duration::from_secs(1);
+/// A silence this long ends a coast. In high resolution a coasting wheel
+/// reports every few milliseconds until it all but stands still.
+const COAST_END: Duration = Duration::from_millis(100);
+/// After a shorter silence, a report above this fraction of the one before it
+/// is the same coast with reports lost in between. A click made after a finger
+/// stopped the wheel starts far slower.
+const COAST_RESUMES: f64 = 0.5;
 
 /// One directly scrolled main wheel.
 #[derive(Default)]
 pub struct DirectWheel {
     /// Signed travel from the last notch, in notches; zero in free spin.
     travel: f64,
+    /// Whether `travel` may count from somewhere other than a notch: the
+    /// ratchet engages at an unknown position, and travel left over at a rest
+    /// is a click held halfway or a miscount. The next rest drops it.
+    adrift: bool,
     /// Sees SmartShift release the ratchet while the wheel's mode still says
     /// it ratchets.
     release: FreeSpinDetector,
-    last_report: Option<Instant>,
+    /// When the last report came, and its signed notches.
+    last_report: Option<(Instant, f64)>,
 }
 
 impl DirectWheel {
     /// The signed notches to scroll now for a report of `notches` at `at`.
     pub fn report(&mut self, at: Instant, notches: f64, mode: WheelMode) -> f64 {
         if mode == WheelMode::Free {
-            *self = Self::default();
+            *self = Self {
+                adrift: true,
+                ..Self::default()
+            };
             return notches;
         }
-        let rested = self
+        let (silence, before) = self
             .last_report
-            .replace(at)
-            .is_some_and(|last| at.saturating_duration_since(last) >= REST);
-        if rested {
-            self.travel = 0.0;
+            .replace((at, notches))
+            .map_or((Duration::ZERO, 0.0), |(last, before)| {
+                (at.saturating_duration_since(last), before)
+            });
+        if silence >= REST {
+            if self.adrift {
+                self.travel = 0.0;
+            }
+            self.adrift = !self.adrift;
         }
         self.travel += notches;
-        // A silence before this report may have ended the spin already.
-        self.release.tick(at);
-        if self.release.report(at, notches) == WheelPhase::FreeSpin {
+        if self.coasts(at, notches, silence, before) {
+            self.adrift = true;
             // The first report of the spin also scrolls the travel the
             // ratchet still held back.
             return std::mem::take(&mut self.travel);
@@ -66,6 +84,26 @@ impl DirectWheel {
         let step = whole.copysign(self.travel);
         self.travel -= step;
         step
+    }
+
+    /// Whether a report of `notches`, `silence` after one of `before`, belongs
+    /// to a coast with the ratchet released.
+    fn coasts(&mut self, at: Instant, notches: f64, silence: Duration, before: f64) -> bool {
+        if silence >= COAST_END {
+            self.release = FreeSpinDetector::default();
+        }
+        // The silence before this report may have ended the spin already.
+        self.release.tick(at);
+        match self.release.report(at, notches) {
+            WheelPhase::FreeSpin => true,
+            WheelPhase::Stopped(StopReason::Silence)
+                if notches * before.signum() > COAST_RESUMES * before.abs() =>
+            {
+                self.release.resume_free_spin(at);
+                true
+            }
+            WheelPhase::Ratchet | WheelPhase::Stopped(_) => false,
+        }
     }
 }
 
@@ -205,12 +243,32 @@ mod tests {
         );
     }
 
+    /// The ratchet engages anywhere between two notches, and the wheel then
+    /// falls into one. What that counted says nothing about the next click.
     #[test]
     fn a_rested_wheel_counts_from_the_notch_it_rests_in() {
         let mut wheel = DirectWheel::default();
         let start = Instant::now();
-        assert_eq!(wheel.report(start, 0.5, WheelMode::Ratchet), 0.0);
-        assert_eq!(wheel.report(start + REST, 0.25, WheelMode::Ratchet), 0.0);
+        let at = |ms| start + Duration::from_millis(ms);
+        assert_eq!(wheel.report(at(0), 0.3, WheelMode::Free), 0.3);
+        assert_eq!(wheel.report(at(8), 0.5, WheelMode::Ratchet), 0.0);
+        assert_eq!(wheel.report(at(1_100), 0.25, WheelMode::Ratchet), 0.0);
+    }
+
+    #[test]
+    fn a_click_held_halfway_still_scrolls_its_notch() {
+        let mut wheel = DirectWheel::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        for click in 0..3 {
+            let pressed = 4_000 * click;
+            assert_eq!(wheel.report(at(pressed), 0.5, WheelMode::Ratchet), 0.0);
+            assert_eq!(
+                wheel.report(at(pressed + 1_500), 0.5, WheelMode::Ratchet),
+                1.0,
+                "click {click}"
+            );
+        }
     }
 
     /// A slow deliberate click pauses between reports without coming to rest.
@@ -304,6 +362,40 @@ mod tests {
         );
         let steps = slow_click(&mut wheel, end + Duration::from_millis(500));
         assert_eq!(scrolled(&steps), [1.0]);
+    }
+
+    /// Below the speeds the detector watches for a stop, only the pause
+    /// between clicks tells them from the end of the coast.
+    #[test]
+    fn slow_clicks_soon_after_a_coast_fades_scroll_whole_notches() {
+        let mut wheel = DirectWheel::default();
+        let (mut at, _) = turn(
+            &mut wheel,
+            Instant::now(),
+            |t| 200.0 - 60.0 * t,
+            Duration::from_millis(3_200),
+        );
+        for click in 0..4 {
+            at += Duration::from_millis(120);
+            let steps = slow_click(&mut wheel, at);
+            assert_eq!(scrolled(&steps), [1.0], "click {click}");
+            at += Duration::from_millis(8 * 15);
+        }
+    }
+
+    #[test]
+    fn a_coast_goes_on_in_fine_steps_after_a_gap_in_its_reports() {
+        for (speed, gap) in [(70.0, 80), (150.0, 60), (30.0, 50)] {
+            let mut wheel = DirectWheel::default();
+            let start = Instant::now();
+            let (end, _) = turn(&mut wheel, start, |_| 200.0, Duration::from_millis(200));
+            let slowing = |t: f64| (200.0 - 100.0 * t).max(speed);
+            let (end, _) = turn(&mut wheel, end, slowing, Duration::from_secs(2));
+            let resumed = end + Duration::from_millis(gap);
+            let (_, turned) = turn(&mut wheel, resumed, |_| speed, Duration::from_millis(500));
+            let (reported, scrolled): (Vec<f64>, Vec<f64>) = turned.into_iter().unzip();
+            assert_eq!(scrolled, reported, "{gap} ms gap at {speed} notches/s");
+        }
     }
 
     #[test]
