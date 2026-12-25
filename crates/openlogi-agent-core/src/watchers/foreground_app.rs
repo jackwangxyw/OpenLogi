@@ -5,6 +5,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use openlogi_core::app::ForegroundApp;
+use openlogi_hook::PostedInput;
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
 
@@ -47,10 +48,16 @@ const fn idle_recovery() -> IdleRecovery {
     }
 }
 
-/// Channel item: `Some(app)` when an app is frontmost; `None` for "no
-/// foreground app" (rare on macOS — Finder is usually frontmost even when
-/// nothing else is).
-pub type ForegroundUpdate = Option<ForegroundApp>;
+/// Channel item: what is in front.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ForegroundUpdate {
+    /// `None` for "no foreground app" (rare on macOS — Finder is usually
+    /// frontmost even when nothing else is).
+    pub app: Option<ForegroundApp>,
+    /// What becomes of input the agent posts to it. One application can run
+    /// elevated and not, so this changes on its own.
+    pub posted_input: PostedInput,
+}
 
 /// Watch foreground application changes.
 ///
@@ -200,7 +207,11 @@ fn publish_current(
     tx: &mpsc::UnboundedSender<ForegroundUpdate>,
     changes: &mut ForegroundChanges,
 ) -> bool {
-    publish(tx, changes, openlogi_hook::frontmost_application())
+    let current = ForegroundUpdate {
+        app: openlogi_hook::frontmost_application(),
+        posted_input: openlogi_hook::posted_input(),
+    };
+    publish(tx, changes, current)
 }
 
 fn publish(
@@ -223,21 +234,38 @@ fn publish(
 mod tests {
     use super::*;
 
-    fn app(id: &str) -> ForegroundApp {
-        ForegroundApp::unnamed(id.to_owned())
+    fn app(id: &str) -> ForegroundUpdate {
+        ForegroundUpdate {
+            app: Some(ForegroundApp::unnamed(id.to_owned())),
+            posted_input: PostedInput::Arrives,
+        }
     }
 
     #[test]
     fn first_snapshot_and_only_changes_are_published() {
         let mut changes = ForegroundChanges::default();
 
-        // `None` is a real foreground snapshot, distinct from "not published".
-        assert!(changes.observe(&None));
-        assert!(!changes.observe(&None));
-        assert!(changes.observe(&Some(app("com.example.One"))));
-        assert!(!changes.observe(&Some(app("com.example.One"))));
-        assert!(changes.observe(&Some(app("com.example.Two"))));
-        assert!(changes.observe(&None));
+        // No app is a real foreground snapshot, distinct from "not published".
+        let none = ForegroundUpdate::default();
+        assert!(changes.observe(&none));
+        assert!(!changes.observe(&none));
+        assert!(changes.observe(&app("com.example.One")));
+        assert!(!changes.observe(&app("com.example.One")));
+        assert!(changes.observe(&app("com.example.Two")));
+        assert!(changes.observe(&none));
+    }
+
+    #[test]
+    fn an_elevated_window_of_the_same_application_is_a_change() {
+        let mut changes = ForegroundChanges::default();
+        let elevated = ForegroundUpdate {
+            posted_input: PostedInput::Dropped,
+            ..app("cmd.exe")
+        };
+        assert!(changes.observe(&app("cmd.exe")));
+        assert!(changes.observe(&elevated));
+        assert!(!changes.observe(&elevated));
+        assert!(changes.observe(&app("cmd.exe")));
     }
 
     #[test]

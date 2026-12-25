@@ -495,6 +495,11 @@ trait HookBackend {
         None
     }
 
+    /// See [`crate::posted_input`].
+    fn posted_input() -> PostedInput {
+        PostedInput::Arrives
+    }
+
     /// See [`crate::cursor_position`].
     fn cursor_position() -> Option<CursorPosition> {
         None
@@ -657,6 +662,25 @@ impl Hook {
 #[must_use]
 pub fn frontmost_application() -> Option<ForegroundApp> {
     Backend::frontmost_app()
+}
+
+/// What becomes of input this process posts to the frontmost application.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PostedInput {
+    /// The application receives it.
+    #[default]
+    Arrives,
+    /// Windows silently drops it: the application runs at a higher integrity
+    /// level, as Task Manager and anything run as administrator do. Input from
+    /// the device itself still reaches it.
+    Dropped,
+}
+
+/// Return what becomes of input this process posts to the frontmost
+/// application. [`watch_frontmost_application_changes`] reports its changes.
+#[must_use]
+pub fn posted_input() -> PostedInput {
+    Backend::posted_input()
 }
 
 /// Return the Safari process captured by the latest macOS foreground-app

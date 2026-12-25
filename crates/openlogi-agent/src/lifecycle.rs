@@ -439,7 +439,7 @@ impl Running {
             WatcherEvent::Camera(active) => {
                 self.orchestrator.lock().await.set_camera_active(active);
             }
-            WatcherEvent::App(app) => self.apply_foreground(app).await,
+            WatcherEvent::App(foreground) => self.apply_foreground(foreground).await,
             WatcherEvent::Pointer(context) if self.pointer_is_over_the_ring(context.target) => {
                 debug!("pointer is over the Actions Ring — keeping the profile that opened it");
                 self.held_pointer = Some(context);
@@ -542,8 +542,8 @@ impl Running {
 
     /// Publish one foreground-app change and cancel button lifecycles whose
     /// bindings were resolved against the previous app profile.
-    async fn apply_foreground(&self, app: ForegroundUpdate) {
-        if self.orchestrator.lock().await.set_current_app(app) {
+    async fn apply_foreground(&self, foreground: ForegroundUpdate) {
+        if self.orchestrator.lock().await.set_foreground(foreground) {
             self.inputs.dispatcher.cancel_all_buttons();
         }
     }

@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(target_os = "windows")]
 use std::sync::{Mutex, PoisonError};
 
-use crate::ForegroundApp;
+use crate::{ForegroundApp, PostedInput};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum WorkerPhase {
@@ -74,7 +74,10 @@ pub(super) struct ForegroundChanges {
 
 enum PublishedForeground {
     NotYet,
-    Value(Option<ForegroundApp>),
+    Value {
+        app: Option<ForegroundApp>,
+        posted_input: PostedInput,
+    },
 }
 
 impl Default for ForegroundChanges {
@@ -86,14 +89,22 @@ impl Default for ForegroundChanges {
 }
 
 impl ForegroundChanges {
-    pub(super) fn observe(&mut self, current: Option<&ForegroundApp>) -> bool {
+    pub(super) fn observe(
+        &mut self,
+        current: Option<&ForegroundApp>,
+        posted_input: PostedInput,
+    ) -> bool {
         if matches!(
             &self.published,
-            PublishedForeground::Value(published) if published.as_ref() == current
+            PublishedForeground::Value { app, posted_input: published }
+                if app.as_ref() == current && *published == posted_input
         ) {
             return false;
         }
-        self.published = PublishedForeground::Value(current.cloned());
+        self.published = PublishedForeground::Value {
+            app: current.cloned(),
+            posted_input,
+        };
         true
     }
 }
@@ -175,13 +186,24 @@ mod tests {
     fn foreground_changes_publish_the_initial_snapshot_and_semantic_changes() {
         let mut changes = ForegroundChanges::default();
 
-        assert!(changes.observe(None));
-        assert!(!changes.observe(None));
+        assert!(changes.observe(None, PostedInput::Arrives));
+        assert!(!changes.observe(None, PostedInput::Arrives));
         let one = app("c:\\apps\\one.exe");
-        assert!(changes.observe(Some(&one)));
-        assert!(!changes.observe(Some(&one)));
+        assert!(changes.observe(Some(&one), PostedInput::Arrives));
+        assert!(!changes.observe(Some(&one), PostedInput::Arrives));
         let two = app("c:\\apps\\two.exe");
-        assert!(changes.observe(Some(&two)));
-        assert!(changes.observe(None));
+        assert!(changes.observe(Some(&two), PostedInput::Arrives));
+        assert!(changes.observe(None, PostedInput::Arrives));
+    }
+
+    #[test]
+    fn an_elevated_window_of_the_same_application_is_a_change() {
+        let mut changes = ForegroundChanges::default();
+        let cmd = app("c:\\windows\\system32\\cmd.exe");
+
+        assert!(changes.observe(Some(&cmd), PostedInput::Arrives));
+        assert!(changes.observe(Some(&cmd), PostedInput::Dropped));
+        assert!(!changes.observe(Some(&cmd), PostedInput::Dropped));
+        assert!(changes.observe(Some(&cmd), PostedInput::Arrives));
     }
 }

@@ -32,14 +32,33 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use openlogi_core::config::FunctionKey;
 
 use super::cursor::{MonitorDpi, PhysicalCursorPosition};
+use super::integrity::outranks_this_process;
 use super::scroll_direction::ScrollDirection;
 use super::worker::{WorkerEvent, WorkerPhase, WorkerStatus};
 use crate::{
     ButtonId, CursorPosition, EventDisposition, ForegroundApp, HookBackend, HookError, HookEvent,
-    KeyEvent, KeyModifiers, MouseEvent, ScrollDelta,
+    KeyEvent, KeyModifiers, MouseEvent, PostedInput, ScrollDelta,
 };
 
 const WHEEL_DELTA: f64 = 120.0;
+
+/// The process that owns the foreground window.
+fn frontmost_process() -> Option<u32> {
+    // SAFETY: GetForegroundWindow takes no arguments and returns a window handle
+    // or null; no preconditions.
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.is_null() {
+        return None;
+    }
+
+    let mut pid = 0;
+    // SAFETY: `hwnd` is the non-null handle just returned; `&raw mut pid` is a
+    // valid out-pointer the call writes the owning process id into.
+    unsafe {
+        GetWindowThreadProcessId(hwnd, &raw mut pid);
+    }
+    (pid != 0).then_some(pid)
+}
 
 /// Shared profile identity for both foreground and pointer-owned processes.
 pub(super) fn application_for_process(pid: u32) -> Option<ForegroundApp> {
@@ -150,24 +169,15 @@ impl HookBackend for Backend {
     }
 
     fn frontmost_app() -> Option<ForegroundApp> {
-        // SAFETY: GetForegroundWindow takes no arguments and returns a window handle
-        // or null; no preconditions.
-        let hwnd = unsafe { GetForegroundWindow() };
-        if hwnd.is_null() {
-            return None;
-        }
+        application_for_process(frontmost_process()?)
+    }
 
-        let mut pid = 0;
-        // SAFETY: `hwnd` is the non-null handle just returned; `&raw mut pid` is a
-        // valid out-pointer the call writes the owning process id into.
-        unsafe {
-            GetWindowThreadProcessId(hwnd, &raw mut pid);
+    fn posted_input() -> PostedInput {
+        if frontmost_process().is_some_and(outranks_this_process) {
+            PostedInput::Dropped
+        } else {
+            PostedInput::Arrives
         }
-        if pid == 0 {
-            return None;
-        }
-
-        application_for_process(pid)
     }
 
     fn cursor_position() -> Option<CursorPosition> {

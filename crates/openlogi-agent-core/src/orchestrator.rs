@@ -34,6 +34,7 @@ use openlogi_hid::{
     SidetoneLevel, WriteError, commands_for_light_settings, is_reserved_keyboard_control,
     key_display_for,
 };
+use openlogi_hook::PostedInput;
 #[cfg(test)]
 use openlogi_ipc::ChosenLight;
 use openlogi_ipc::{InventoryHealth, LockKeyChange, NoticeKind, SavedConfig};
@@ -57,6 +58,7 @@ use crate::receiver_access::ReceiverAccess;
 use crate::runtime::hook::{HookMaps, SharedHookMaps};
 use crate::runtime::scroll::ScrollPreferences;
 use crate::runtime::{PageTurn, PointerSelection};
+use crate::watchers::foreground_app::ForegroundUpdate;
 use crate::watchers::host_switch::{HostSwitchLink, HostSwitchLinks};
 use crate::watchers::inventory::InventoryRefresh;
 use crate::watchers::key_display::{KeyDisplaySpec, KeyFace, SharedKeyDisplaySpecs};
@@ -650,6 +652,9 @@ pub struct Orchestrator {
     /// broader mouse-remapping path is available so losing the hook leaves the
     /// side buttons native.
     os_mouse_hook_available: bool,
+    /// What becomes of input posted to the frontmost application. Where it is
+    /// dropped, a diverted main wheel would scroll nothing, so it stays native.
+    posted_input: PostedInput,
     /// Private producer halves for the read-only runtime projections in
     /// `shared`, keeping the orchestrator's single-writer contract structural.
     capture_plans_tx: watch::Sender<Arc<CapturePublication>>,
@@ -779,6 +784,7 @@ impl Orchestrator {
             follower_cookies: Arc::default(),
             keypad_pages: BTreeMap::new(),
             os_mouse_hook_available: false,
+            posted_input: PostedInput::default(),
             capture_plans_tx,
             keyboard_specs_tx,
             key_display_specs_tx,
@@ -1328,7 +1334,7 @@ impl Orchestrator {
                 self.pointer_selection(Some(&dev.config_key), app, pointer_target);
             plan.dispatch.invert_wheel = wheel_inverted(&self.config, dev);
             plan.target.spec.divert_main_wheel =
-                main_wheel_divert(&self.config, dev, self.os_mouse_hook_available);
+                main_wheel_divert(&self.config, dev, self.may_post_scrolling());
             let mut plan = plan.with_onboard(&self.config, layout);
             if let Some(keyboard) = keyboards
                 .iter()
@@ -1364,6 +1370,11 @@ impl Orchestrator {
         }
         self.os_mouse_hook_available = available;
         self.publish_capture_plans();
+    }
+
+    /// Whether scrolling the agent posts in a diverted wheel's place arrives.
+    fn may_post_scrolling(&self) -> bool {
+        self.os_mouse_hook_available && self.posted_input == PostedInput::Arrives
     }
 
     /// Apply a fresh inventory snapshot. Always refreshes the snapshot the IPC
@@ -1907,7 +1918,7 @@ impl Orchestrator {
     /// fields with its divert, and a write here would select native
     /// reporting under it.
     fn wheel_mode_change(&self, dev: &AgentDevice) -> Option<crate::hardware::WheelModeChange> {
-        configured_wheel_mode(&self.config, dev, self.os_mouse_hook_available)
+        configured_wheel_mode(&self.config, dev, self.may_post_scrolling())
     }
 
     /// The latest inventory snapshot (for the IPC `inventory()` poll). Empty
@@ -2095,6 +2106,16 @@ impl Orchestrator {
         self.publish_hook_maps(self.hook_maps_for(self.current_key()));
         self.publish_capture_plans();
         previous != self.mouse_context().1
+    }
+
+    /// Publish what is in front. Returns what [`Self::set_current_app`] does.
+    pub fn set_foreground(&mut self, foreground: ForegroundUpdate) -> bool {
+        self.posted_input = foreground.posted_input;
+        let rebound = self.set_current_app(foreground.app);
+        // The same application can run elevated and not, so its identifier
+        // alone does not republish the wheel's plan.
+        self.publish_capture_plans();
+        rebound
     }
 
     /// Replace the config (after `config.toml` changed) and rebuild everything.
